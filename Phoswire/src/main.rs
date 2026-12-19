@@ -76,11 +76,38 @@ enum Command {
     },
     /// Show the open TCP connections of whitelisted apps
     Connections,
+    /// Manage IP blocklists: addresses no program may connect to, whitelisted or not
+    Blocklist {
+        #[command(subcommand)]
+        action: BlocklistCommand,
+    },
     /// Run the firewall in this console instead of as a service (elevated; for testing)
     Run,
     /// Service entry point, used by the service control manager
     #[command(hide = true)]
     Service,
+}
+
+#[derive(Subcommand)]
+enum BlocklistCommand {
+    /// Import a list of addresses and CIDRs (FireHOL .netset/.ipset, Spamhaus
+    /// DROP), or replace the list of that name. Private and reserved ranges
+    /// are dropped.
+    Add {
+        /// Letters, digits, `-` and `_`, such as firehol_level1
+        name: String,
+        file: String,
+    },
+    /// Remove a list
+    Remove { name: String },
+    /// Show the imported lists
+    List,
+    /// Show connections a blocklist stopped since the service started
+    Hits {
+        /// Forget the recorded hits
+        #[arg(long)]
+        clear: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -119,6 +146,15 @@ fn run(command: Command) -> Result<(), String> {
         Command::Blocked { clear: true } => Request::ClearBlocked,
         Command::Blocked { clear: false } => Request::Blocked,
         Command::Connections => Request::Connections,
+        Command::Blocklist { action } => match action {
+            // The service reads the file, so it needs a full path it can see:
+            // not one on a drive mapped only in this session.
+            BlocklistCommand::Add { name, file } => Request::BlocklistAdd { name, path: win::resolve_path(&file)? },
+            BlocklistCommand::Remove { name } => Request::BlocklistRemove { name },
+            BlocklistCommand::List => Request::Blocklists,
+            BlocklistCommand::Hits { clear: true } => Request::ClearBlocklistHits,
+            BlocklistCommand::Hits { clear: false } => Request::BlocklistHits,
+        },
     };
     print_reply(ipc::request(&request)?)
 }
@@ -152,6 +188,12 @@ fn print_reply(reply: Reply) -> Result<(), String> {
             println!("  mode:    {}", s.mode);
             println!("  rules:   {}", s.rules);
             println!("  filters: {}", s.filters);
+            if s.blocklists > 0 {
+                println!(
+                    "  blocklists: {} ({} filters, {} connections stopped)",
+                    s.blocklists, s.blocklist_filters, s.counters.blocklist_drops
+                );
+            }
             match s.mode {
                 Mode::Learning => {
                     println!("  Outbound traffic is open and being learned; switch back with `phoswire mode normal`.");
@@ -237,6 +279,33 @@ fn print_reply(reply: Reply) -> Result<(), String> {
                     b.remote,
                     b.count,
                     age(b.last)
+                );
+            }
+        }
+        Reply::Blocklists { lists, filters } => {
+            if lists.is_empty() {
+                println!("No blocklists. Import one with `phoswire blocklist add <name> <file>`.");
+            }
+            for b in &lists {
+                println!("{:<24} {:>7} entries  updated {}  from {}", b.name, b.entries, age(b.updated), b.source);
+            }
+            if !lists.is_empty() {
+                println!("{filters} filters in force (lists merged, overlaps removed)");
+            }
+        }
+        Reply::BlocklistHits { hits } => {
+            if hits.is_empty() {
+                println!("No connection has been stopped by a blocklist.");
+            }
+            for h in &hits {
+                println!(
+                    "{}  -> {} {}  x{}  {}  [{}]",
+                    h.path,
+                    protocol_name(h.protocol),
+                    h.remote,
+                    h.count,
+                    age(h.last),
+                    h.lists.join(", ")
                 );
             }
         }
