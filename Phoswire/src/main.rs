@@ -302,7 +302,7 @@ fn print_reply(reply: Reply) -> Result<(), String> {
                 );
             }
         }
-        Reply::Blocklists { lists, filters } => {
+        Reply::Blocklists { lists, filters, errors } => {
             if lists.is_empty() {
                 println!("No blocklists. `phoswire blocklist add spamhaus_drop` adds the recommended one.");
             }
@@ -317,6 +317,9 @@ fn print_reply(reply: Reply) -> Result<(), String> {
                 }
                 if let Some(p) = b.preset.as_deref().and_then(blocklist::preset) {
                     println!("{:<24} {}", "", p.credit);
+                }
+                if let Some(e) = errors.get(&b.name) {
+                    println!("{:<24} last download failed: {e}", "");
                 }
             }
             if !lists.is_empty() {

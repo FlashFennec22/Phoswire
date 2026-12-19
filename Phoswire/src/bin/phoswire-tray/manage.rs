@@ -29,13 +29,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use crate::admin::{self, age, ask, change, message};
 use crate::theme;
 
 /// Command-line switch that opens this window instead of the tray.
 pub const ARG: &str = "--manage";
-/// Added when this program restarts itself through UAC, so that a start that
-/// still lacks administrator rights reports it rather than trying again.
-const RELAUNCHED_ARG: &str = "--elevated";
 
 const CLASS: PCWSTR = w!("PhoswireWhitelistWindow");
 const TITLE: &str = "Phoswire \u{2014} whitelist";
@@ -93,34 +91,14 @@ fn with_mgr<R>(f: impl FnOnce(&mut Manager) -> R) -> Option<R> {
 /// From the tray menu: brings up the whitelist window, starting it with
 /// administrator rights (Windows asks through UAC) if it is not open yet.
 pub fn open(owner: HWND) {
-    if let Some(window) = existing_window() {
-        bring_up(window);
-        return;
-    }
-    if let Err(e) = launch_elevated(owner) {
-        message(owner, &e, MB_ICONERROR);
-    }
+    admin::open(owner, CLASS, ARG, "whitelist");
 }
 
 /// `phoswire-tray --manage`: shows the whitelist window until it is closed.
 pub fn run(args: &[String]) {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-
-        if !win::is_elevated() {
-            if args.iter().any(|a| a == RELAUNCHED_ARG) {
-                message(
-                    null_mut(),
-                    "Managing the whitelist needs administrator rights, and this window was started without them.",
-                    MB_ICONERROR,
-                );
-            } else if let Err(e) = launch_elevated(null_mut()) {
-                message(null_mut(), &e, MB_ICONERROR);
-            }
-            return;
-        }
-        if let Some(window) = existing_window() {
-            bring_up(window);
+        if !admin::may_run(args, CLASS, ARG, "the whitelist") {
             return;
         }
 
@@ -206,7 +184,7 @@ pub fn run(args: &[String]) {
             col.iSubItem = i as i32;
             SendMessageW(list, LVM_INSERTCOLUMNW, i, &col as *const _ as LPARAM);
         }
-        SetWindowSubclass(list, Some(list_subclass), 1, 0);
+        SetWindowSubclass(list, Some(theme::list_subclass), 1, 0);
 
         let mgr = Manager {
             hwnd,
@@ -242,75 +220,6 @@ pub fn run(args: &[String]) {
                 DispatchMessageW(&msg);
             }
         }
-    }
-}
-
-/// Starts `phoswire-tray --manage` with administrator rights. Windows asks
-/// the user through UAC; declining is not an error.
-fn launch_elevated(owner: HWND) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot find phoswire-tray.exe: {e}"))?;
-    let file = wide(&exe.to_string_lossy());
-    let params = wide(&format!("{ARG} {RELAUNCHED_ARG}"));
-    unsafe {
-        let mut info: SHELLEXECUTEINFOW = zeroed();
-        info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
-        info.fMask = SEE_MASK_NOASYNC;
-        info.hwnd = owner;
-        info.lpVerb = w!("runas");
-        info.lpFile = file.as_ptr();
-        info.lpParameters = params.as_ptr();
-        info.nShow = SW_SHOWNORMAL;
-        if ShellExecuteExW(&mut info) != 0 {
-            return Ok(());
-        }
-    }
-    match win::last_error() {
-        ERROR_CANCELLED => Ok(()),
-        code => Err(format!("Could not start the whitelist window with administrator rights (error {code}).")),
-    }
-}
-
-/// The whitelist window already open in this session, if any. Only a window
-/// of this very program counts: any program may register the class name.
-fn existing_window() -> Option<HWND> {
-    let hwnd = unsafe { FindWindowW(CLASS, null()) };
-    if hwnd.is_null() {
-        return None;
-    }
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-    let theirs = win::process_path(pid)?;
-    let ours = std::env::current_exe().ok()?;
-    config::eq_ignore_case(&theirs, &ours.to_string_lossy()).then_some(hwnd)
-}
-
-fn bring_up(hwnd: HWND) {
-    unsafe {
-        if IsIconic(hwnd) != 0 {
-            ShowWindow(hwnd, SW_RESTORE);
-        }
-        SetForegroundWindow(hwnd);
-    }
-}
-
-fn message(owner: HWND, text: &str, icon: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    let text = wide(text);
-    unsafe { MessageBoxW(owner, text.as_ptr(), w!("Phoswire"), MB_OK | icon) }
-}
-
-fn ask(owner: HWND, text: &str) -> bool {
-    let text = wide(text);
-    let answer =
-        unsafe { MessageBoxW(owner, text.as_ptr(), w!("Phoswire"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) };
-    answer == IDYES
-}
-
-/// Sends one change to the service; the message of its answer, or why not.
-fn change(req: &Request) -> Result<String, String> {
-    match ipc::request(req)? {
-        Reply::Done { message } => Ok(message),
-        Reply::Error { message } => Err(message),
-        _ => Err("unexpected answer from the service".into()),
     }
 }
 
@@ -558,16 +467,6 @@ fn row_texts(rule: &Rule) -> [String; 5] {
     [display_name(rule), rule.path.clone(), source.into(), age(rule.added), notes.join(", ")]
 }
 
-fn age(then: u64) -> String {
-    let secs = config::now().saturating_sub(then);
-    match secs {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{}m ago", secs / 60),
-        3600..=86_399 => format!("{}h ago", secs / 3600),
-        _ => format!("{}d ago", secs / 86_400),
-    }
-}
-
 /// Asks the service to remove the selected rules, after confirming.
 fn delete_selected() {
     let Some((hwnd, rules)) = with_mgr(|m| (m.hwnd, m.selected_rules())) else { return };
@@ -725,32 +624,6 @@ fn pick_programs(owner: HWND) -> Vec<String> {
             files.iter().map(|f| Path::new(dir).join(f).to_string_lossy().into_owned()).collect()
         }
     }
-}
-
-/// Paints the column titles in the dark theme, where the header style would
-/// write them in black.
-unsafe extern "system" fn list_subclass(
-    hwnd: HWND,
-    msg: u32,
-    wp: WPARAM,
-    lp: LPARAM,
-    _id: usize,
-    _data: usize,
-) -> LRESULT {
-    if msg == WM_NOTIFY {
-        let cd = &*(lp as *const NMCUSTOMDRAW);
-        if cd.hdr.code == NM_CUSTOMDRAW && theme::get().dark {
-            match cd.dwDrawStage {
-                CDDS_PREPAINT => return CDRF_NOTIFYITEMDRAW as LRESULT,
-                CDDS_ITEMPREPAINT => {
-                    SetTextColor(cd.hdc, theme::DARK_TEXT);
-                    return CDRF_DODEFAULT as LRESULT;
-                }
-                _ => {}
-            }
-        }
-    }
-    DefSubclassProc(hwnd, msg, wp, lp)
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {

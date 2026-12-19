@@ -28,6 +28,13 @@ To change the whitelist without a terminal, right-click the tray icon and choose
 - *Add entry…* opens the usual Windows file dialog, limited to programs (`.exe`). Several can be picked at once. A program in a folder that ordinary users can write to gets a warning first (see *Rules trust a path, not a file* below).
 - *Delete entry* (or the Delete key) removes the selected entries after asking.
 
+IP blocklists (see *Can it block known-bad IP addresses?* below) have a window of their own: *Manage blocklists…* in the same menu, again after a UAC prompt. It lists every blocklist with its size, source, age and when it is next downloaded:
+
+- *Add list…* offers the built-in Spamhaus DROP list, a list to download from an `https://` address and keep up to date, or a file to import once. A download takes a few seconds.
+- *Update now* downloads the selected lists straight away. A new copy that is less than half or more than three times the size of the list in force is held back, and the window asks whether to accept it anyway.
+- *Remove* (or the Delete key) removes the selected lists after asking.
+- A list whose last download failed is shown in red, with the reason. Double-click a list, or press Enter, to see everything about it, including the copyright notice that came with the data.
+
 The same menu can also start and stop the firewall and switch learning mode, each after a UAC prompt:
 
 - *Start Phoswire* and *Stop Phoswire* start and stop the service, like `phoswire start` and `phoswire stop`. While it is stopped, only Windows Firewall applies.
@@ -41,7 +48,7 @@ Type **phoswire** into an elevated terminal after installing for a list of comma
 
 Yes. The whitelist decides which programs may connect; a blocklist decides where nobody may connect, whitelisted programs included. Malware that gets past Windows Security usually works through programs that are already trusted (PowerShell, `curl`, a browser, code injected into a service), and a blocklist stops those from reaching known command-and-control servers.
 
-From an elevated terminal:
+Right-click the tray icon and choose *Manage blocklists…* (see above), or from an elevated terminal:
 
 ```
 phoswire blocklist add spamhaus_drop

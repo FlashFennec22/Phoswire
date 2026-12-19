@@ -22,6 +22,7 @@ use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, OpenThemeDataForDpi};
+use windows_sys::Win32::UI::Shell::DefSubclassProc;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// Windows 11's dark window background and text.
@@ -78,6 +79,23 @@ impl Theme {
     /// Gives a button the theme's visual style.
     pub fn apply_button(&self, hwnd: HWND) {
         unsafe { SetWindowTheme(hwnd, self.control_style().unwrap_or(null()), null()) };
+    }
+
+    /// Gives a text box the theme's border and scroll bars; its colours come
+    /// from [`Theme::color_edit`].
+    pub fn apply_edit(&self, hwnd: HWND) {
+        let style = if self.dark { w!("DarkMode_CFD") } else { null() };
+        unsafe { SetWindowTheme(hwnd, style, null()) };
+    }
+
+    /// Answers `WM_CTLCOLOREDIT`, and `WM_CTLCOLORSTATIC` for a read-only
+    /// text box: the theme's text on its background.
+    pub fn color_edit(&self, hdc: HDC) -> LRESULT {
+        unsafe {
+            SetTextColor(hdc, self.text);
+            SetBkColor(hdc, self.background);
+        }
+        self.brush as LRESULT
     }
 }
 
@@ -215,4 +233,30 @@ pub fn draw_checkbox(cd: &NMCUSTOMDRAW) -> LRESULT {
         SelectObject(hdc, old_font);
     }
     CDRF_SKIPDEFAULT as LRESULT
+}
+
+/// Paints the column titles in the dark theme, where the header style would
+/// write them in black.
+pub unsafe extern "system" fn list_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if msg == WM_NOTIFY {
+        let cd = &*(lp as *const NMCUSTOMDRAW);
+        if cd.hdr.code == NM_CUSTOMDRAW && get().dark {
+            match cd.dwDrawStage {
+                CDDS_PREPAINT => return CDRF_NOTIFYITEMDRAW as LRESULT,
+                CDDS_ITEMPREPAINT => {
+                    SetTextColor(cd.hdc, DARK_TEXT);
+                    return CDRF_DODEFAULT as LRESULT;
+                }
+                _ => {}
+            }
+        }
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
 }
