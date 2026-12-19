@@ -18,9 +18,10 @@ use windows_service::service_control_handler::{self, ServiceControlHandlerResult
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 
-use crate::config::{self, Config, Mode, Source};
+use crate::blocklist::{self, Net};
+use crate::config::{self, BlocklistInfo, Config, Mode, Source};
 use crate::conns;
-use crate::ipc::{self, Blocked, Counters, Reply, Request, Status};
+use crate::ipc::{self, Blocked, BlocklistHit, Counters, Reply, Request, Status};
 use crate::wfp::{self, Engine, NetEvent};
 use crate::win;
 
@@ -51,6 +52,29 @@ const REFRESH_MIN: Duration = Duration::from_secs(10);
 /// versioned folder and only administrators can add versions next to it.
 fn versioned(path: &str) -> Option<String> {
     config::version_pattern(path).filter(|p| win::pattern_protected(p))
+}
+
+/// Every list's networks in one set, merged.
+fn merge_lists(lists: &[(String, Vec<Net>)]) -> Vec<Net> {
+    blocklist::aggregate(lists.iter().flat_map(|(_, nets)| nets.iter().copied()).collect())
+}
+
+/// Writes a file that must not exist yet, so nothing is ever written through
+/// a leftover someone else planted.
+fn write_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn protocol_name(p: u8) -> String {
+    match p {
+        1 => "ICMP".into(),
+        6 => "TCP".into(),
+        17 => "UDP".into(),
+        58 => "ICMPv6".into(),
+        other => format!("protocol {other}"),
+    }
 }
 
 /// Set once the data directory has been verified; until then nothing is
@@ -112,6 +136,17 @@ pub struct Core {
     /// The filters have been removed for good; housekeeping must not put
     /// them back.
     stopped: bool,
+    /// The networks of each blocklist in `cfg.blocklists`, by name.
+    lists: Vec<(String, Vec<Net>)>,
+    /// All lists merged: what the blocklist filters are made from.
+    merged: Vec<Net>,
+    /// (program, remote address) -> hits.
+    blocklist_hits: HashMap<String, BlocklistHit>,
+    /// Why the blocklist filters could not be installed; retried with the
+    /// filter check while set.
+    blocklist_error: Option<String>,
+    /// Blocklists in the config whose addresses could not be read.
+    blocklist_problems: Vec<String>,
 }
 
 impl Core {
@@ -201,21 +236,80 @@ impl Core {
             refresh_due: false,
             refresh_failed: false,
             stopped: false,
+            lists: Vec::new(),
+            merged: Vec::new(),
+            blocklist_hits: HashMap::new(),
+            blocklist_error: None,
+            blocklist_problems: Vec::new(),
         };
-        core.reapply()?;
+        core.load_blocklists();
+        let (specs, warnings) = wfp::build_policy(&core.cfg);
+        core.install(&specs, warnings)?;
+        // The whitelist is what keeps the machine safe; a blocklist that
+        // cannot be installed is reported and retried, not a reason to fail.
+        if let Err(e) = core.sync_blocklist() {
+            log(&format!("installing the blocklist filters failed: {e}"));
+        }
         log(&format!(
-            "started: mode {}, {} rules, {} filters",
+            "started: mode {}, {} rules, {} filters, {} blocklist filters",
             core.cfg.mode,
             core.cfg.rules.len(),
-            core.engine.filter_count()
+            core.engine.filter_count(),
+            core.engine.blocklist_count()
         ));
+        core.blocklist_problems.iter().for_each(|p| log(p));
         Ok((core, rx))
     }
 
     /// Pushes the current configuration into WFP.
     fn reapply(&mut self) -> Result<(), String> {
         let (specs, warnings) = wfp::build_policy(&self.cfg);
-        self.install(&specs, warnings)
+        self.install(&specs, warnings)?;
+        self.sync_blocklist()
+    }
+
+    /// Reads the saved addresses of every blocklist in the config. A list
+    /// that cannot be read stays in the config, blocks nothing, and is
+    /// reported in `status` until it is imported again.
+    fn load_blocklists(&mut self) {
+        self.lists.clear();
+        self.blocklist_problems.clear();
+        if self.storage_problem.is_some() {
+            if !self.cfg.blocklists.is_empty() {
+                self.blocklist_problems.push("blocklists are not loaded while the data directory cannot be trusted".into());
+            }
+            return;
+        }
+        for info in &self.cfg.blocklists {
+            let path = blocklist::file(&info.name);
+            // The data directory is locked down, but files below it are not
+            // checked by `secure_dir`.
+            let read = match crate::win::path_owner_trusted(&path) {
+                true => std::fs::read_to_string(&path).map_err(|e| e.to_string()),
+                false => Err("missing, or not created by an administrator".into()),
+            };
+            match read {
+                Ok(text) => self.lists.push((info.name.clone(), blocklist::parse(&text).nets)),
+                Err(e) => self.blocklist_problems.push(format!(
+                    "blocklist `{}` blocks nothing: {} is unreadable ({e}); import it again with `phoswire blocklist add`",
+                    info.name,
+                    path.display()
+                )),
+            }
+        }
+        self.merged = merge_lists(&self.lists);
+    }
+
+    /// Makes the blocklist filters match the lists and the mode.
+    fn sync_blocklist(&mut self) -> Result<(), String> {
+        let nets: &[Net] = if self.cfg.mode == Mode::Disabled { &[] } else { &self.merged };
+        let specs = wfp::build_blocklist(nets);
+        if self.engine.blocklist_is_current(&specs) && self.blocklist_error.is_none() {
+            return Ok(());
+        }
+        let result = self.engine.apply_blocklist(&specs);
+        self.blocklist_error = result.as_ref().err().cloned();
+        result
     }
 
     fn install(&mut self, specs: &[wfp::FilterSpec], warnings: Vec<String>) -> Result<(), String> {
@@ -265,6 +359,7 @@ impl Core {
     pub fn shutdown(&mut self) {
         self.stopped = true;
         let _ = self.engine.apply(&[]);
+        let _ = self.engine.apply_blocklist(&[]);
         let _ = self.engine.set_allow_events(false);
         self.record_allow_events();
     }
@@ -308,6 +403,14 @@ impl Core {
                         FILTER_CHECK.as_secs()
                     ));
                 }
+                if let Some(e) = &self.blocklist_error {
+                    warnings.push(format!(
+                        "the blocklist filters could not be installed, so listed addresses are not blocked: {e}; \
+                         retried every {}s",
+                        FILTER_CHECK.as_secs()
+                    ));
+                }
+                warnings.extend(self.blocklist_problems.iter().cloned());
                 if let (true, Some(e)) = (self.learning_overdue(), &self.expire_error) {
                     warnings.push(format!(
                         "the learning period is over but switching to normal failed, so outbound traffic is \
@@ -331,6 +434,8 @@ impl Core {
                     learning_until: self.cfg.learning_until.filter(|_| learning),
                     rules: self.cfg.rules.len(),
                     filters: installed - missing,
+                    blocklists: self.cfg.blocklists.len(),
+                    blocklist_filters: self.engine.blocklist_count(),
                     warnings,
                     unresolved: self.unresolved.clone(),
                     counters: self.counters.clone(),
@@ -425,7 +530,128 @@ impl Core {
             Request::Connections => {
                 Ok(Reply::Connections { mode: self.cfg.mode, apps: conns::collect(&self.cfg.rules) })
             }
+            Request::BlocklistAdd { name, path } => self.add_blocklist(name, path),
+            Request::BlocklistRemove { name } => self.remove_blocklist(&name),
+            Request::Blocklists => {
+                Ok(Reply::Blocklists { lists: self.cfg.blocklists.clone(), filters: self.engine.blocklist_count() })
+            }
+            Request::BlocklistHits => {
+                let mut hits: Vec<BlocklistHit> = self.blocklist_hits.values().cloned().collect();
+                hits.sort_by_key(|h| std::cmp::Reverse(h.last));
+                Ok(Reply::BlocklistHits { hits })
+            }
+            Request::ClearBlocklistHits => {
+                self.blocklist_hits.clear();
+                done("blocklist hits cleared".into())
+            }
         }
+    }
+
+    /// Imports (or re-imports) a blocklist from a file. The cleaned list is
+    /// written next to the config under a temporary name, the filters are
+    /// changed, and only then does the file take its real name, so a failure
+    /// at any step leaves the previous list in force.
+    fn add_blocklist(&mut self, name: String, path: String) -> Result<Reply, String> {
+        if !blocklist::valid_name(&name) {
+            return Err(format!("`{name}` is not a usable name: use 1 to 64 letters, digits, `-` and `_`"));
+        }
+        let path = config::strip_verbatim(&path);
+        let size = std::fs::metadata(&path).map_err(|e| format!("cannot read {path}: {e}"))?.len();
+        if size > blocklist::MAX_FILE {
+            return Err(format!("{path} is larger than {} MiB; that is not a blocklist", blocklist::MAX_FILE >> 20));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        let parsed = blocklist::parse(&String::from_utf8_lossy(&bytes));
+        let dropped = format!(
+            "{} private or reserved, {} broader than /8 or /16, {} lines not an address",
+            parsed.reserved, parsed.too_broad, parsed.invalid
+        );
+        if parsed.nets.is_empty() {
+            return Err(format!("{path} has no usable entries ({dropped})"));
+        }
+
+        let mut lists = self.lists.clone();
+        match lists.iter_mut().find(|(n, _)| *n == name) {
+            Some(list) => list.1 = parsed.nets.clone(),
+            None => lists.push((name.clone(), parsed.nets.clone())),
+        }
+        let merged = merge_lists(&lists);
+        if merged.len() > blocklist::MAX_ENTRIES {
+            return Err(format!(
+                "with this list the blocklists would hold {} entries once merged; the most is {}",
+                merged.len(),
+                blocklist::MAX_ENTRIES
+            ));
+        }
+
+        let save = self.storage_problem.is_none();
+        let (file, tmp) = (blocklist::file(&name), blocklist::file(&format!("{name}.new")));
+        if save {
+            std::fs::create_dir_all(blocklist::dir()).map_err(|e| format!("creating {}: {e}", blocklist::dir().display()))?;
+            let _ = std::fs::remove_file(&tmp);
+            write_new(&tmp, blocklist::render(&name, &path, &parsed.nets).as_bytes())
+                .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+        }
+
+        let info = BlocklistInfo { name: name.clone(), source: path.clone(), updated: config::now(), entries: parsed.nets.len() };
+        let mut new = self.cfg.clone();
+        let replaced = match new.blocklists.iter_mut().find(|b| b.name == name) {
+            Some(b) => {
+                *b = info.clone();
+                true
+            }
+            None => {
+                new.blocklists.push(info.clone());
+                false
+            }
+        };
+        let old = (std::mem::replace(&mut self.lists, lists), std::mem::replace(&mut self.merged, merged));
+        let result = self.commit(new);
+        // `commit` can fail after the change went through (saving the config).
+        if !self.cfg.blocklists.contains(&info) {
+            (self.lists, self.merged) = old;
+            let _ = self.sync_blocklist();
+            let _ = std::fs::remove_file(&tmp);
+            return Err(result.unwrap_err());
+        }
+        self.blocklist_problems.retain(|p| !p.starts_with(&format!("blocklist `{name}` ")));
+        if save {
+            std::fs::rename(&tmp, &file).map_err(|e| {
+                format!("the list is in force, but saving it as {} failed ({e}); it is lost on restart", file.display())
+            })?;
+        }
+        result?;
+        log(&format!("blocklist {name}: {} entries from {path} ({dropped})", parsed.nets.len()));
+        Ok(Reply::Done {
+            message: format!(
+                "blocklist `{name}` {}: {} entries from {path}\ndropped: {dropped}\nall blocklists: {} filters",
+                if replaced { "updated" } else { "added" },
+                parsed.nets.len(),
+                self.engine.blocklist_count()
+            ),
+        })
+    }
+
+    fn remove_blocklist(&mut self, name: &str) -> Result<Reply, String> {
+        let index = self.cfg.blocklists.iter().position(|b| b.name == name).ok_or_else(|| format!("no blocklist `{name}`"))?;
+        let mut new = self.cfg.clone();
+        new.blocklists.remove(index);
+        let lists: Vec<_> = self.lists.iter().filter(|(n, _)| n != name).cloned().collect();
+        let merged = merge_lists(&lists);
+        let old = (std::mem::replace(&mut self.lists, lists), std::mem::replace(&mut self.merged, merged));
+        let result = self.commit(new);
+        if self.cfg.blocklists.iter().any(|b| b.name == name) {
+            (self.lists, self.merged) = old;
+            let _ = self.sync_blocklist();
+            return Err(result.unwrap_err());
+        }
+        self.blocklist_problems.retain(|p| !p.starts_with(&format!("blocklist `{name}` ")));
+        if self.storage_problem.is_none() {
+            let _ = std::fs::remove_file(blocklist::file(name));
+        }
+        result?;
+        log(&format!("blocklist {name} removed"));
+        Ok(Reply::Done { message: format!("removed blocklist `{name}`") })
     }
 
     fn remove_at(&mut self, index: usize) -> Result<Reply, String> {
@@ -464,6 +690,13 @@ impl Core {
             self.counters.allow_events += 1;
         } else {
             self.counters.drop_events += 1;
+        }
+        if !ev.allowed && self.engine.is_blocklist(ev.filter_id) {
+            // Before the checks below: a hit is worth recording even when
+            // WFP does not name the program.
+            self.counters.blocklist_drops += 1;
+            self.record_blocklist_hit(&ev);
+            return;
         }
         if ev.loopback {
             return;
@@ -588,6 +821,7 @@ impl Core {
             return;
         }
         self.filters_checked = Instant::now();
+        self.check_blocklist_filters();
         let missing = self.engine.missing_filters();
         if missing == 0 {
             self.repair_failed = false;
@@ -603,6 +837,28 @@ impl Core {
                     log(&format!("{missing} filter(s) are missing from the filter engine and reinstalling failed: {e}"));
                 }
                 self.repair_failed = true;
+            }
+        }
+    }
+
+    /// Retries blocklist filters that could not be installed, and reinstalls
+    /// them if something removed them from the engine.
+    fn check_blocklist_filters(&mut self) {
+        let had_error = self.blocklist_error.is_some();
+        if had_error {
+            if self.sync_blocklist().is_ok() {
+                log("blocklist filters installed after an earlier failure");
+            }
+            return;
+        }
+        if self.engine.blocklist_count() == 0 || !self.engine.blocklist_missing() {
+            return;
+        }
+        match self.engine.reinstall_blocklist() {
+            Ok(()) => log("blocklist filters had been removed from the filter engine; reinstalled"),
+            Err(e) => {
+                log(&format!("blocklist filters are missing from the filter engine and reinstalling failed: {e}"));
+                self.blocklist_error = Some(e);
             }
         }
     }
@@ -683,6 +939,54 @@ impl Core {
                 0
             }
         }
+    }
+
+    /// Records a connection a blocklist stopped, and logs the first attempt
+    /// by each program at each address: this is about the strongest sign of
+    /// an infection Phoswire can see, and worth more than the block itself.
+    fn record_blocklist_hit(&mut self, ev: &NetEvent) {
+        let mut subject = ev.app.as_deref().map(win::nt_to_dos).unwrap_or_else(|| "?".into());
+        if win::is_svchost(&subject) {
+            let services = self.services_for(ev);
+            if !services.is_empty() {
+                subject = format!("{subject} [service: {}]", services.join(", "));
+            }
+        }
+        let remote = match ev.remote {
+            Some(addr) => format!("{}", std::net::SocketAddr::new(addr, ev.remote_port)),
+            None => "?".into(),
+        };
+        let key = format!("{}|{}", subject.to_lowercase(), ev.remote.map(|a| a.to_string()).unwrap_or_default());
+        let now = config::now();
+        if let Some(hit) = self.blocklist_hits.get_mut(&key) {
+            hit.count += 1;
+            hit.last = now;
+            hit.remote = remote;
+            return;
+        }
+        let lists: Vec<String> = match ev.remote {
+            Some(addr) => self
+                .lists
+                .iter()
+                .filter(|(_, nets)| nets.iter().any(|n| n.contains(addr)))
+                .map(|(name, _)| name.clone())
+                .collect(),
+            None => Vec::new(),
+        };
+        log(&format!(
+            "BLOCKLIST: {subject} tried to reach {remote} ({}, listed in {})",
+            protocol_name(ev.protocol),
+            if lists.is_empty() { "?".into() } else { lists.join(", ") }
+        ));
+        if self.blocklist_hits.len() >= MAX_BLOCKED {
+            if let Some(oldest) = self.blocklist_hits.iter().min_by_key(|(_, h)| h.last).map(|(k, _)| k.clone()) {
+                self.blocklist_hits.remove(&oldest);
+            }
+        }
+        self.blocklist_hits.insert(
+            key,
+            BlocklistHit { path: subject, remote, protocol: ev.protocol, lists, count: 1, first: now, last: now },
+        );
     }
 
     fn record_block(&mut self, ev: &NetEvent, path: String, inbound: bool) {

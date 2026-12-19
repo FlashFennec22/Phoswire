@@ -260,11 +260,27 @@ pub struct Config {
     pub learning_until: Option<u64>,
     #[serde(default)]
     pub rules: Vec<Rule>,
+    /// IP blocklists; the addresses themselves are kept in
+    /// `blocklists\<name>.txt` (see [`crate::blocklist`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocklists: Vec<BlocklistInfo>,
+}
+
+/// An imported IP blocklist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlocklistInfo {
+    pub name: String,
+    /// The file it was imported from.
+    pub source: String,
+    /// Unix seconds of the last import.
+    pub updated: u64,
+    /// Networks kept after cleaning and merging.
+    pub entries: usize,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { mode: Mode::Normal, learning_since: None, learning_until: None, rules: Vec::new() }
+        Config { mode: Mode::Normal, learning_since: None, learning_until: None, rules: Vec::new(), blocklists: Vec::new() }
     }
 }
 
@@ -629,6 +645,19 @@ mod tests {
         // A second start finds nothing left to do.
         assert!(cfg.normalize_paths().is_empty());
         assert!(cfg.generalize(version_pattern).is_empty());
+    }
+
+    #[test]
+    fn configs_without_blocklists_parse_and_none_are_saved() {
+        let cfg: Config = serde_json::from_str(r#"{"mode":"normal","rules":[]}"#).unwrap();
+        assert!(cfg.blocklists.is_empty());
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("blocklists"));
+        let with = Config {
+            blocklists: vec![BlocklistInfo { name: "a".into(), source: r"C:\a.netset".into(), updated: 1, entries: 2 }],
+            ..Config::default()
+        };
+        let back: Config = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+        assert_eq!(back.blocklists, with.blocklists);
     }
 
     #[test]

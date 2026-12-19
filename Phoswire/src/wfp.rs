@@ -5,6 +5,12 @@
 //! across sublayers so that a block from any of them wins, which means
 //! traffic must be accepted by both Phoswire and Windows Firewall.
 //!
+//! IP blocklists live in a second sublayer that holds nothing but blocks.
+//! Arbitration makes them win over every permit in the first, the app
+//! whitelist and learning mode's catch-all included, so no program reaches a
+//! listed address. Being separate, the thousands of blocklist filters are
+//! not rebuilt each time the whitelist changes.
+//!
 //! The session is dynamic: every object added here disappears when the engine
 //! handle closes, so a crashed or stopped service never leaves the machine
 //! locked out.
@@ -20,10 +26,16 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
+use crate::blocklist::Net;
 use crate::config::{self, Config, Mode, Rule, SYSTEM_APP};
 use crate::win::{self, wide, IPPROTO_ICMPV6, IPPROTO_UDP};
 
 const SUBLAYER_KEY: GUID = GUID::from_u128(0x7068_6f73_7769_7265_a1f0_3c5d_9e2b_4a61);
+const BLOCKLIST_SUBLAYER_KEY: GUID = GUID::from_u128(0x7068_6f73_7769_7265_b10c_3c5d_9e2b_4a61);
+/// Above the whitelist's sublayer, so that when both would drop a
+/// connection the event names the blocklist filter and the hit is recorded
+/// as one.
+const BLOCKLIST_SUBLAYER_WEIGHT: u16 = 0x8100;
 const FILTER_NOT_FOUND: u32 = windows_sys::Win32::Foundation::FWP_E_FILTER_NOT_FOUND as u32;
 
 const W_BLOCK: u8 = 0;
@@ -70,6 +82,8 @@ pub enum Cond {
     App(Vec<u8>),
     /// Self-relative security descriptor the caller's token must pass.
     UserSd(Vec<u8>),
+    /// The remote address is in this network.
+    RemoteNet(Net),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,6 +100,21 @@ impl FilterSpec {
     fn permit(name: impl Into<String>, layer: Layer, weight: u8, conds: Vec<Cond>) -> Self {
         FilterSpec { name: name.into(), layer, permit: true, weight, conds }
     }
+}
+
+/// One outbound block per network, for the blocklist sublayer. Inbound is
+/// left alone: unsolicited connections reach only programs with an inbound
+/// rule, and the threat a blocklist answers is a program calling out.
+pub fn build_blocklist(nets: &[Net]) -> Vec<FilterSpec> {
+    nets.iter()
+        .map(|net| FilterSpec {
+            name: format!("Phoswire blocklist: {net}"),
+            layer: if net.addr.is_ipv4() { Layer::ConnectV4 } else { Layer::ConnectV6 },
+            permit: false,
+            weight: 0,
+            conds: vec![Cond::RemoteNet(*net)],
+        })
+        .collect()
 }
 
 /// Builds the WFP application id for an executable path.
@@ -354,6 +383,10 @@ pub struct Engine {
     block_ids: HashSet<u64>,
     /// What `filter_ids` were made from.
     specs: Vec<FilterSpec>,
+    /// The blocklist sublayer's filters, kept apart from the rest.
+    blocklist_ids: Vec<u64>,
+    blocklist_set: HashSet<u64>,
+    blocklist_specs: Vec<FilterSpec>,
     /// Run-time layer ids, as reported in net events.
     layer_ids: Vec<(u16, Layer)>,
 }
@@ -399,6 +432,9 @@ impl Engine {
                 filter_ids: Vec::new(),
                 block_ids: HashSet::new(),
                 specs: Vec::new(),
+                blocklist_ids: Vec::new(),
+                blocklist_set: HashSet::new(),
+                blocklist_specs: Vec::new(),
                 layer_ids: Vec::new(),
             };
 
@@ -407,6 +443,13 @@ impl Engine {
             sublayer.displayData.name = name.as_mut_ptr();
             sublayer.weight = 0x8000;
             check("adding the sublayer", FwpmSubLayerAdd0(handle, &sublayer, null_mut()))?;
+
+            let mut bl_name = wide("Phoswire blocklist");
+            let mut sublayer: FWPM_SUBLAYER0 = zeroed();
+            sublayer.subLayerKey = BLOCKLIST_SUBLAYER_KEY;
+            sublayer.displayData.name = bl_name.as_mut_ptr();
+            sublayer.weight = BLOCKLIST_SUBLAYER_WEIGHT;
+            check("adding the blocklist sublayer", FwpmSubLayerAdd0(handle, &sublayer, null_mut()))?;
 
             for layer in Layer::ALL {
                 let mut info: *mut FWPM_LAYER0 = null_mut();
@@ -426,17 +469,7 @@ impl Engine {
     /// no longer be asked about). Anything but zero means traffic is not
     /// being filtered as configured.
     pub fn missing_filters(&self) -> usize {
-        self.filter_ids
-            .iter()
-            .filter(|&&id| unsafe {
-                let mut filter: *mut FWPM_FILTER0 = null_mut();
-                let rc = FwpmFilterGetById0(self.handle, id, &mut filter);
-                if !filter.is_null() {
-                    FwpmFreeMemory0(&mut filter as *mut _ as *mut *mut core::ffi::c_void);
-                }
-                rc != 0
-            })
-            .count()
+        self.filter_ids.iter().filter(|&&id| !self.filter_exists(id)).count()
     }
 
     /// True while the machine-wide "report allowed connections" flag is on
@@ -467,10 +500,75 @@ impl Engine {
     /// Atomically replaces every Phoswire filter with `specs`. On failure the
     /// previous filter set stays in force.
     pub fn apply(&mut self, specs: &[FilterSpec]) -> Result<(), String> {
+        let ids = self.replace(SUBLAYER_KEY, &self.filter_ids, specs)?;
+        self.block_ids = ids.iter().zip(specs).filter(|(_, s)| !s.permit).map(|(&id, _)| id).collect();
+        self.filter_ids = ids;
+        self.specs = specs.to_vec();
+        Ok(())
+    }
+
+    /// Atomically replaces the blocklist filters with `specs` (from
+    /// [`build_blocklist`]). On failure the previous set stays in force.
+    pub fn apply_blocklist(&mut self, specs: &[FilterSpec]) -> Result<(), String> {
+        let ids = self.replace(BLOCKLIST_SUBLAYER_KEY, &self.blocklist_ids, specs)?;
+        self.blocklist_set = ids.iter().copied().collect();
+        self.blocklist_ids = ids;
+        self.blocklist_specs = specs.to_vec();
+        Ok(())
+    }
+
+    /// Installs the blocklist filters last applied again, as new filters.
+    pub fn reinstall_blocklist(&mut self) -> Result<(), String> {
+        let specs = std::mem::take(&mut self.blocklist_specs);
+        let result = self.apply_blocklist(&specs);
+        if result.is_err() {
+            self.blocklist_specs = specs;
+        }
+        result
+    }
+
+    pub fn blocklist_is_current(&self, specs: &[FilterSpec]) -> bool {
+        self.blocklist_specs == specs
+    }
+
+    pub fn blocklist_count(&self) -> usize {
+        self.blocklist_ids.len()
+    }
+
+    pub fn is_blocklist(&self, filter_id: u64) -> bool {
+        self.blocklist_set.contains(&filter_id)
+    }
+
+    /// Whether blocklist filters have gone from the engine. Asking about
+    /// each of tens of thousands every check would be slow, so a sample
+    /// spread over the set is asked about; whatever removes filters behind
+    /// our back (another tool, a reset of the filter engine) rarely takes
+    /// just a few.
+    pub fn blocklist_missing(&self) -> bool {
+        const SAMPLE: usize = 32;
+        let ids = &self.blocklist_ids;
+        let step = ids.len().div_ceil(SAMPLE).max(1);
+        ids.iter().step_by(step).chain(ids.last()).any(|&id| !self.filter_exists(id))
+    }
+
+    fn filter_exists(&self, id: u64) -> bool {
+        unsafe {
+            let mut filter: *mut FWPM_FILTER0 = null_mut();
+            let rc = FwpmFilterGetById0(self.handle, id, &mut filter);
+            if !filter.is_null() {
+                FwpmFreeMemory0(&mut filter as *mut _ as *mut *mut core::ffi::c_void);
+            }
+            rc == 0
+        }
+    }
+
+    /// In one transaction, deletes `old` and adds `specs` to `sublayer`;
+    /// returns the new filter ids, in the order of `specs`.
+    fn replace(&self, sublayer: GUID, old: &[u64], specs: &[FilterSpec]) -> Result<Vec<u64>, String> {
         unsafe {
             check("starting a transaction", FwpmTransactionBegin0(self.handle, 0))?;
             let result = (|| {
-                for &id in &self.filter_ids {
+                for &id in old {
                     // A filter another tool already removed is as good as
                     // removed; failing here would freeze the policy for good.
                     match FwpmFilterDeleteById0(self.handle, id) {
@@ -478,27 +576,15 @@ impl Engine {
                         rc => check("removing a filter", rc)?,
                     }
                 }
-                let mut ids = Vec::with_capacity(specs.len());
-                let mut blocks = HashSet::new();
-                for spec in specs {
-                    let id = self.add_filter(spec)?;
-                    ids.push(id);
-                    if !spec.permit {
-                        blocks.insert(id);
-                    }
-                }
-                Ok::<_, String>((ids, blocks))
+                specs.iter().map(|spec| self.add_filter(spec, sublayer)).collect::<Result<Vec<u64>, String>>()
             })();
             match result {
-                Ok((ids, blocks)) => {
+                Ok(ids) => {
                     if let Err(e) = check("committing filters", FwpmTransactionCommit0(self.handle)) {
                         FwpmTransactionAbort0(self.handle);
                         return Err(e);
                     }
-                    self.filter_ids = ids;
-                    self.block_ids = blocks;
-                    self.specs = specs.to_vec();
-                    Ok(())
+                    Ok(ids)
                 }
                 Err(e) => {
                     FwpmTransactionAbort0(self.handle);
@@ -508,10 +594,12 @@ impl Engine {
         }
     }
 
-    unsafe fn add_filter(&self, spec: &FilterSpec) -> Result<u64, String> {
+    unsafe fn add_filter(&self, spec: &FilterSpec, sublayer: GUID) -> Result<u64, String> {
         let mut name = wide(&spec.name);
         // Boxed so the pointers stored in the conditions stay valid.
         let mut blobs: Vec<Box<FWP_BYTE_BLOB>> = Vec::new();
+        let mut v4_masks: Vec<Box<FWP_V4_ADDR_AND_MASK>> = Vec::new();
+        let mut v6_masks: Vec<Box<FWP_V6_ADDR_AND_MASK>> = Vec::new();
         let mut conds: Vec<FWPM_FILTER_CONDITION0> = Vec::with_capacity(spec.conds.len());
         for cond in &spec.conds {
             let mut c: FWPM_FILTER_CONDITION0 = zeroed();
@@ -555,6 +643,27 @@ impl Engine {
                         c.conditionValue.Anonymous.sd = ptr;
                     }
                 }
+                Cond::RemoteNet(net) => {
+                    c.fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
+                    match net.addr {
+                        IpAddr::V4(a) => {
+                            let mut m = Box::new(FWP_V4_ADDR_AND_MASK {
+                                // WFP takes IPv4 addresses as host-order numbers.
+                                addr: u32::from(a),
+                                mask: if net.prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(net.prefix)) },
+                            });
+                            c.conditionValue.r#type = FWP_V4_ADDR_MASK;
+                            c.conditionValue.Anonymous.v4AddrMask = &mut *m;
+                            v4_masks.push(m);
+                        }
+                        IpAddr::V6(a) => {
+                            let mut m = Box::new(FWP_V6_ADDR_AND_MASK { addr: a.octets(), prefixLength: net.prefix });
+                            c.conditionValue.r#type = FWP_V6_ADDR_MASK;
+                            c.conditionValue.Anonymous.v6AddrMask = &mut *m;
+                            v6_masks.push(m);
+                        }
+                    }
+                }
             }
             conds.push(c);
         }
@@ -562,7 +671,7 @@ impl Engine {
         let mut filter: FWPM_FILTER0 = zeroed();
         filter.displayData.name = name.as_mut_ptr();
         filter.layerKey = spec.layer.key();
-        filter.subLayerKey = SUBLAYER_KEY;
+        filter.subLayerKey = sublayer;
         filter.weight.r#type = FWP_UINT8;
         filter.weight.Anonymous.uint8 = spec.weight;
         filter.numFilterConditions = conds.len() as u32;
@@ -570,7 +679,7 @@ impl Engine {
         filter.action.r#type = if spec.permit { FWP_ACTION_PERMIT } else { FWP_ACTION_BLOCK };
         let mut id = 0u64;
         let rc = FwpmFilterAdd0(self.handle, &filter, null_mut(), &mut id);
-        drop(blobs);
+        drop((blobs, v4_masks, v6_masks));
         check(&format!("adding filter `{}`", spec.name), rc)?;
         Ok(id)
     }
@@ -864,6 +973,82 @@ mod tests {
         assert!(cfg.mode == Mode::Learning && cfg.learning_until.is_none());
         let req: crate::ipc::Request = serde_json::from_str(r#"{"cmd":"set_mode","mode":"normal"}"#).unwrap();
         assert!(matches!(req, crate::ipc::Request::SetMode { hours: None, .. }));
+    }
+
+    #[test]
+    fn blocklist_filters_only_block_outbound() {
+        let nets: Vec<Net> = ["5.188.10.0/23", "1.2.3.4", "2a0b:4340::/32"]
+            .iter()
+            .map(|s| Net::parse(s).unwrap())
+            .collect();
+        let specs = build_blocklist(&nets);
+        assert_eq!(specs.len(), 3);
+        for (spec, net) in specs.iter().zip(&nets) {
+            assert!(!spec.permit, "{}", spec.name);
+            assert!(!spec.layer.is_inbound());
+            assert_eq!(spec.layer == Layer::ConnectV6, net.addr.is_ipv6());
+            assert_eq!(spec.conds, [Cond::RemoteNet(*net)]);
+        }
+        assert!(build_blocklist(&[]).is_empty());
+    }
+
+    /// Needs an elevated prompt and a working internet connection:
+    /// `cargo test --lib blocklist_beats -- --ignored --nocapture`.
+    /// Whitelists this test binary, then blocks a public address and checks
+    /// the whitelist no longer gets it through.
+    #[test]
+    #[ignore]
+    fn blocklist_beats_an_app_permit() {
+        use std::net::{SocketAddr, TcpStream};
+        use std::time::Duration;
+        let target: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let reach = || TcpStream::connect_timeout(&target, Duration::from_secs(3)).is_ok();
+        let mut engine = Engine::open().expect("run elevated");
+        let me = app_id(&std::env::current_exe().unwrap().to_string_lossy()).unwrap();
+        let mut specs: Vec<FilterSpec> = Layer::OUTBOUND
+            .iter()
+            .map(|&l| FilterSpec::permit("Phoswire test: me", l, W_APP, vec![Cond::App(me.clone())]))
+            .collect();
+        specs.extend(Layer::OUTBOUND.iter().map(|&layer| FilterSpec {
+            name: "Phoswire test: default block".into(),
+            layer,
+            permit: false,
+            weight: W_BLOCK,
+            conds: vec![],
+        }));
+        engine.apply(&specs).unwrap();
+        assert!(reach(), "the whitelisted test binary should reach {target}");
+        let list = build_blocklist(&[Net::parse("1.1.1.1").unwrap()]);
+        engine.apply_blocklist(&list).unwrap();
+        assert!(!engine.blocklist_missing());
+        assert!(!reach(), "the blocklist should have overridden the app permit");
+        engine.apply_blocklist(&[]).unwrap();
+        assert!(reach(), "removing the blocklist should restore access");
+    }
+
+    /// Needs an elevated prompt: `cargo test --lib blocklist_scale -- --ignored --nocapture`.
+    /// Reports how long installing and replacing a large blocklist takes.
+    #[test]
+    #[ignore]
+    fn blocklist_scale() {
+        let mut engine = Engine::open().expect("run elevated");
+        for n in [5_000u32, 20_000, crate::blocklist::MAX_ENTRIES as u32] {
+            // 11.x.y.0/24: public space nobody will be using during a test.
+            let nets: Vec<Net> = (0..n)
+                .map(|i| Net::new(IpAddr::V4(Ipv4Addr::from(0x0b00_0000 | (i << 8))), 24).unwrap())
+                .collect();
+            let specs = build_blocklist(&nets);
+            let t = std::time::Instant::now();
+            engine.apply_blocklist(&specs).unwrap();
+            let install = t.elapsed();
+            let t = std::time::Instant::now();
+            engine.reinstall_blocklist().unwrap();
+            println!("{n} entries: installed in {install:?}, replaced in {:?}", t.elapsed());
+            let t = std::time::Instant::now();
+            assert!(!engine.blocklist_missing());
+            println!("  missing check: {:?}", t.elapsed());
+            assert_eq!(engine.blocklist_count(), n as usize);
+        }
     }
 
     #[test]

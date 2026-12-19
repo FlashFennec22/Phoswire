@@ -3,6 +3,7 @@
 //! The library holds everything shared by the `phoswire` command (which is
 //! also the service) and the `phoswire-tray` window.
 
+pub mod blocklist;
 pub mod config;
 pub mod conns;
 pub mod ipc;

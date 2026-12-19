@@ -37,6 +37,25 @@ The same menu can also start and stop the firewall and switch learning mode, eac
 
 Type **phoswire** into an elevated terminal after installing for a list of commands. If you don't know what this means, I would advise against using it for now. The tray icon does expose some functionality graphically.
 
+## Can it block known-bad IP addresses?
+
+Yes. The whitelist decides which programs may connect; a blocklist decides where nobody may connect, whitelisted programs included. Malware that gets past Windows Security usually works through programs that are already trusted (PowerShell, `curl`, a browser, code injected into a service), and a blocklist stops those from reaching known command-and-control servers.
+
+Download a list, then import it from an elevated terminal:
+
+```
+phoswire blocklist add firehol_level1 C:\Downloads\firehol_level1.netset
+phoswire blocklist list
+phoswire blocklist hits
+```
+
+- **Lists are not updated automatically.** Running `blocklist add` again with the same name replaces the list. Lists in the FireHOL `.netset`/`.ipset` format work, as do Spamhaus DROP and other plain lists of addresses and CIDRs. Good choices for blocking outbound traffic are [FireHOL level 1](https://iplists.firehol.org/?ipset=firehol_level1), [Spamhaus DROP](https://iplists.firehol.org/?ipset=spamhaus_drop) and [abuse.ch Feodo Tracker](https://iplists.firehol.org/?ipset=feodo). Lists of scanners and brute-force attackers mostly cover inbound attacks, which NAT already keeps out, and they block more harmless sites.
+- **Private and reserved ranges are dropped on import.** Many lists, FireHOL level 1 among them, include `10.0.0.0/8`, `192.168.0.0/16` and the like, and blocking those would cut you off from your own network. Entries broader than `/8` (IPv6: `/16`) are refused too.
+- **Hits are logged.** A blocked attempt is stronger evidence of infection than anything else Phoswire sees. `phoswire blocklist hits` shows which program tried to reach which address, and the first attempt by each program at each address is written to `phoswire.log`.
+- **It cannot catch everything.** A lot of malware talks to its operators through Cloudflare, AWS, Azure, GitHub, Discord or Telegram, which cannot be blocked by address. Lists also go stale, and a shared hosting address can block an innocent site along with a bad one.
+- **Blocklists apply in learning mode.** A program cannot be learned from a connection to a listed address. `phoswire mode disabled` removes the blocklist filters too.
+- **Up to 50,000 entries in total, after merging.** Each entry becomes a filter in the Windows Filtering Platform.
+
 ## Is there an updater function?
 
 No updater is planned.

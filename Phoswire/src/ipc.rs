@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 
-use crate::config::{Mode, Rule};
+use crate::config::{BlocklistInfo, Mode, Rule};
 use crate::conns::AppConnections;
 use crate::win::{handle_owner_trusted, last_error, process_path, sddl_to_sd, wide};
 
@@ -66,12 +66,28 @@ pub enum Request {
     ClearBlocked,
     /// The open connections of every whitelisted program.
     Connections,
+    /// Import an IP blocklist from a file the service reads, replacing any
+    /// list of the same name.
+    BlocklistAdd { name: String, path: String },
+    BlocklistRemove { name: String },
+    Blocklists,
+    /// Connections stopped by a blocklist since the service started.
+    BlocklistHits,
+    ClearBlocklistHits,
 }
 
 impl Request {
     /// Requests the viewer pipe may answer: they report and change nothing.
     pub fn read_only(&self) -> bool {
-        matches!(self, Request::Status | Request::List | Request::Blocked | Request::Connections)
+        matches!(
+            self,
+            Request::Status
+                | Request::List
+                | Request::Blocked
+                | Request::Connections
+                | Request::Blocklists
+                | Request::BlocklistHits
+        )
     }
 }
 
@@ -86,6 +102,11 @@ pub struct Status {
     pub learning_until: Option<u64>,
     pub rules: usize,
     pub filters: usize,
+    /// IP blocklists imported, and the filters made from them.
+    #[serde(default)]
+    pub blocklists: usize,
+    #[serde(default)]
+    pub blocklist_filters: usize,
     pub warnings: Vec<String>,
     /// Shared-host connections seen while learning that could not be tied to
     /// a service and therefore were not whitelisted.
@@ -105,6 +126,25 @@ pub struct Counters {
     pub ignored_events: u64,
     pub learned_from_events: u64,
     pub learned_from_sockets: u64,
+    /// Connections a blocklist stopped.
+    #[serde(default)]
+    pub blocklist_drops: u64,
+}
+
+/// A program's attempts to reach one listed address.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlocklistHit {
+    /// The program, or `?` when WFP did not say.
+    pub path: String,
+    /// Address and port.
+    pub remote: String,
+    pub protocol: u8,
+    /// Every list the address is on.
+    pub lists: Vec<String>,
+    pub count: u64,
+    /// Unix seconds.
+    pub first: u64,
+    pub last: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +166,8 @@ pub enum Reply {
     Rules { rules: Vec<Rule> },
     Blocked { entries: Vec<Blocked> },
     Connections { mode: Mode, apps: Vec<AppConnections> },
+    Blocklists { lists: Vec<BlocklistInfo>, filters: usize },
+    BlocklistHits { hits: Vec<BlocklistHit> },
     Error { message: String },
 }
 
@@ -359,6 +401,11 @@ mod tests {
         assert!(!Request::RemoveIndex { index: 1 }.read_only());
         assert!(!Request::Remove { path: "x".into(), service: None }.read_only());
         assert!(!Request::SetMode { mode: Mode::Learning, hours: None }.read_only());
+        assert!(Request::Blocklists.read_only());
+        assert!(Request::BlocklistHits.read_only());
+        assert!(!Request::ClearBlocklistHits.read_only());
+        assert!(!Request::BlocklistAdd { name: "x".into(), path: "y".into() }.read_only());
+        assert!(!Request::BlocklistRemove { name: "x".into() }.read_only());
         // Parsed rather than built, so fields added to `Allow` later need no change here.
         let allow: Request = serde_json::from_str(r#"{"cmd":"allow","path":"x","service":null,"inbound":false}"#).unwrap();
         assert!(!allow.read_only());
