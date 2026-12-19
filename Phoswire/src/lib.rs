@@ -5,6 +5,7 @@
 
 pub mod blocklist;
 pub mod config;
+pub mod fetch;
 pub mod conns;
 pub mod ipc;
 pub mod service;

@@ -66,9 +66,24 @@ pub enum Request {
     ClearBlocked,
     /// The open connections of every whitelisted program.
     Connections,
-    /// Import an IP blocklist from a file the service reads, replacing any
-    /// list of the same name.
-    BlocklistAdd { name: String, path: String },
+    /// Add an IP blocklist, replacing any list of the same name: imported
+    /// from a file the service reads (`path`), downloaded from `url`, or,
+    /// with neither, the built-in list called `name`.
+    BlocklistAdd {
+        name: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+    },
+    /// Download one downloaded list now, or all of them.
+    BlocklistUpdate {
+        #[serde(default)]
+        name: Option<String>,
+        /// Accept a copy much smaller or larger than the list in force.
+        #[serde(default)]
+        force: bool,
+    },
     BlocklistRemove { name: String },
     Blocklists,
     /// Connections stopped by a blocklist since the service started.
@@ -404,7 +419,8 @@ mod tests {
         assert!(Request::Blocklists.read_only());
         assert!(Request::BlocklistHits.read_only());
         assert!(!Request::ClearBlocklistHits.read_only());
-        assert!(!Request::BlocklistAdd { name: "x".into(), path: "y".into() }.read_only());
+        assert!(!Request::BlocklistAdd { name: "x".into(), path: Some("y".into()), url: None }.read_only());
+        assert!(!Request::BlocklistUpdate { name: None, force: false }.read_only());
         assert!(!Request::BlocklistRemove { name: "x".into() }.read_only());
         // Parsed rather than built, so fields added to `Allow` later need no change here.
         let allow: Request = serde_json::from_str(r#"{"cmd":"allow","path":"x","service":null,"inbound":false}"#).unwrap();

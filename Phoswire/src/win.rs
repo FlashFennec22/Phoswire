@@ -515,6 +515,36 @@ pub fn service_sd(service: &str) -> Result<Vec<u8>, String> {
     sddl_to_sd(&format!("O:SYG:SYD:(A;;CCRC;;;{sid})"))
 }
 
+/// Like [`service_sd`], for the account this process runs as: SYSTEM for
+/// the service, the administrator for `phoswire run`.
+pub fn own_user_sd() -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let sid = unsafe {
+        let mut token: HANDLE = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(format!("cannot open this process's token (error {})", last_error()));
+        }
+        // u64-backed so TOKEN_USER is suitably aligned.
+        let mut buf = vec![0u64; 64];
+        let mut len = 0u32;
+        let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut len);
+        CloseHandle(token);
+        if ok == 0 {
+            return Err(format!("cannot read this process's account (error {})", last_error()));
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut text = null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut text) == 0 {
+            return Err(format!("cannot convert this process's account (error {})", last_error()));
+        }
+        let s = from_wide_ptr(text);
+        LocalFree(text.cast());
+        s
+    };
+    sddl_to_sd(&format!("O:SYG:SYD:(A;;CCRC;;;{sid})"))
+}
+
 // ---------------------------------------------------------------------------
 // Port -> process -> services
 // ---------------------------------------------------------------------------
