@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use windows_service::service::{
@@ -845,7 +845,13 @@ impl Core {
             }
             Err(e) => {
                 log(&format!("downloading blocklist {name} failed: {e}"));
-                self.fetch_errors.insert(name.clone(), e.clone());
+                // Kept for `status`, which the viewer pipe serves to every
+                // signed-in user: a URL typed in may hold an access key.
+                let shown = match job.info.url.is_some() {
+                    true => job.urls.iter().fold(e.clone(), |e, url| e.replace(url.as_str(), &crate::fetch::redact(url))),
+                    false => e.clone(),
+                };
+                self.fetch_errors.insert(name.clone(), shown);
                 // Remember the attempt, so the next one waits an hour.
                 if let Some(b) = self.cfg.blocklists.iter_mut().find(|b| b.name == name) {
                     b.checked = now;
@@ -1248,8 +1254,23 @@ static FETCHING: Mutex<()> = Mutex::new(());
 /// job in order. The core is locked only to open and close the download
 /// permit and to install the results, never while waiting on the network,
 /// so filtering, net events and the control pipe carry on meanwhile.
-fn run_fetch(core: &Mutex<Core>, jobs: Vec<FetchJob>) -> Vec<Result<String, String>> {
-    let _one = FETCHING.lock().unwrap_or_else(|e| e.into_inner());
+///
+/// With `wait` false (a request on the control pipe), a run already under
+/// way is not waited for: the pipe serves one client at a time, and would
+/// be closed to every other client meanwhile.
+fn run_fetch(core: &Mutex<Core>, jobs: Vec<FetchJob>, wait: bool) -> Vec<Result<String, String>> {
+    let _one = match FETCHING.try_lock() {
+        Ok(one) => one,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) if wait => FETCHING.lock().unwrap_or_else(|e| e.into_inner()),
+        Err(TryLockError::WouldBlock) => {
+            let why = format!(
+                "another download is running (each list gets at most {} s); try again shortly",
+                crate::fetch::TIME_LIMIT.as_secs()
+            );
+            return jobs.iter().map(|job| Err(format!("blocklist `{}`: {why}", job.info.name))).collect();
+        }
+    };
     let mut results: Vec<Option<Result<String, String>>> = (0..jobs.len()).map(|_| None).collect();
     let mut todo = Vec::new();
     {
@@ -1328,14 +1349,14 @@ fn answer(core: &Mutex<Core>, req: Request) -> Reply {
         Request::BlocklistAdd { name, path: None, url } => {
             let job = core.lock().unwrap().add_job(&name, url);
             match job {
-                Ok(job) => fetch_reply(run_fetch(core, vec![job])),
+                Ok(job) => fetch_reply(run_fetch(core, vec![job], false)),
                 Err(message) => Reply::Error { message },
             }
         }
         Request::BlocklistUpdate { name, force } => {
             let jobs = core.lock().unwrap().update_jobs(name.as_deref(), force);
             match jobs {
-                Ok(jobs) => fetch_reply(run_fetch(core, jobs)),
+                Ok(jobs) => fetch_reply(run_fetch(core, jobs, false)),
                 Err(message) => Reply::Error { message },
             }
         }
@@ -1409,7 +1430,7 @@ pub fn run(stop: Receiver<()>, ready: impl FnOnce()) -> Result<(), String> {
             let jobs = c.lock().unwrap().due_jobs(config::now());
             if !jobs.is_empty() {
                 // Successes and failures are logged as they are installed.
-                run_fetch(&c, jobs);
+                run_fetch(&c, jobs, true);
             }
             std::thread::sleep(FETCH_POLL);
         }

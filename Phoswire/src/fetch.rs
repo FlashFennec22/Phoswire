@@ -3,14 +3,21 @@
 //! needs no HTTP library of its own.
 //!
 //! Only `https://` is accepted, redirects are refused rather than followed,
-//! cookies are off, and the body is capped.
+//! cookies are off, and the body is capped, in size and in time.
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Networking::WinHttp::*;
 
 use crate::win::{last_error, wide};
+
+/// The longest a download may take from start to finish, whatever the
+/// server does. WinHTTP's own timeouts apply to each step separately, so
+/// without this a server sending a byte every few seconds would keep a
+/// download, and everyone waiting on it, going indefinitely.
+pub const TIME_LIMIT: Duration = Duration::from_secs(60);
 
 /// The parts of an `https://` URL that WinHTTP wants.
 #[derive(Debug, PartialEq, Eq)]
@@ -64,6 +71,32 @@ pub fn parse_https(url: &str) -> Result<Url, String> {
     Ok(Url { host: host.to_string(), port, path })
 }
 
+/// `url` cut down to its host, for places that people other than
+/// administrators can read: feeds often take an access key in the path or
+/// the query.
+pub fn redact(url: &str) -> String {
+    match parse_https(url) {
+        Ok(u) => {
+            let host = if u.host.contains(':') { format!("[{}]", u.host) } else { u.host };
+            let port = if u.port == 443 { String::new() } else { format!(":{}", u.port) };
+            let rest = if u.path == "/" { "/" } else { "/\u{2026}" };
+            format!("https://{host}{port}{rest}")
+        }
+        Err(_) => "(its URL)".into(),
+    }
+}
+
+/// Milliseconds left until `deadline`, but at most `cap`; `None` once it
+/// has passed.
+fn left(deadline: Instant, cap: u32) -> Option<u32> {
+    let ms = deadline.checked_duration_since(Instant::now())?.as_millis();
+    (ms > 0).then(|| ms.min(u128::from(cap)) as u32)
+}
+
+unsafe fn set_u32(handle: *mut c_void, option: u32, value: u32) -> bool {
+    WinHttpSetOption(handle, option, &value as *const u32 as *const c_void, 4) != 0
+}
+
 /// A WinHTTP handle, closed on drop.
 struct Handle(*mut c_void);
 
@@ -86,19 +119,32 @@ fn describe(code: u32) -> String {
     }
 }
 
-/// Downloads `url` and returns the body, which must come with status 200
-/// and be no larger than `max` bytes.
+/// Downloads `url` and returns the body, which must come with status 200,
+/// be no larger than `max` bytes and arrive within [`TIME_LIMIT`].
 pub fn get(url: &str, max: usize) -> Result<Vec<u8>, String> {
+    get_within(url, max, TIME_LIMIT)
+}
+
+fn get_within(url: &str, max: usize, limit: Duration) -> Result<Vec<u8>, String> {
     let u = parse_https(url)?;
-    let fail = |what: &str| format!("{url}: {what} ({})", describe(last_error()));
+    let deadline = Instant::now() + limit;
+    let late = || format!("{url}: no complete answer within {} s; given up", limit.as_secs());
+    let fail = |what: &str| {
+        let code = last_error();
+        match Instant::now() >= deadline {
+            true => late(),
+            false => format!("{url}: {what} ({})", describe(code)),
+        }
+    };
+    // Each WinHTTP timeout cut down to the time that is left, so that no
+    // single step can run past the deadline.
+    let budget = |cap: u32| left(deadline, cap).ok_or_else(late);
     unsafe {
         let agent = wide(&format!("Phoswire/{}", env!("CARGO_PKG_VERSION")));
         let session = Handle(WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0));
         if session.0.is_null() {
             return Err(fail("starting WinHTTP"));
         }
-        // Resolve, connect, send, receive, in milliseconds.
-        WinHttpSetTimeouts(session.0, 15_000, 15_000, 15_000, 30_000);
         let protocols: u32 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
         // Not fatal: an older WinHTTP refuses TLS 1.3 here and keeps its defaults.
         WinHttpSetOption(session.0, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols as *const u32 as *const c_void, 4);
@@ -127,9 +173,16 @@ pub fn get(url: &str, max: usize) -> Result<Vec<u8>, String> {
         let no_cookies: u32 = WINHTTP_DISABLE_COOKIES;
         WinHttpSetOption(request.0, WINHTTP_OPTION_DISABLE_FEATURE, &no_cookies as *const u32 as *const c_void, 4);
 
+        // Resolve, connect, send, receive, in milliseconds.
+        let (resolve, connect, send, receive) = (budget(15_000)?, budget(15_000)?, budget(15_000)?, budget(30_000)?);
+        WinHttpSetTimeouts(request.0, resolve as i32, connect as i32, send as i32, receive as i32);
         if WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0) == 0 {
             return Err(fail("sending the request"));
         }
+        // Headers, however slowly they come, must be in by the deadline too.
+        let wait = budget(30_000)?;
+        set_u32(request.0, WINHTTP_OPTION_RECEIVE_TIMEOUT, wait);
+        set_u32(request.0, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, wait);
         if WinHttpReceiveResponse(request.0, null_mut()) == 0 {
             return Err(fail("receiving the response"));
         }
@@ -153,6 +206,7 @@ pub fn get(url: &str, max: usize) -> Result<Vec<u8>, String> {
 
         let mut body = Vec::new();
         loop {
+            set_u32(request.0, WINHTTP_OPTION_RECEIVE_TIMEOUT, budget(30_000)?);
             let mut available = 0u32;
             if WinHttpQueryDataAvailable(request.0, &mut available) == 0 {
                 return Err(fail("reading the body"));
@@ -201,6 +255,42 @@ mod tests {
         ] {
             assert!(parse_https(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn redacted_urls_keep_only_the_host() {
+        assert_eq!(redact("https://feeds.example.com/k3y/list.netset?token=abc"), "https://feeds.example.com/\u{2026}");
+        assert_eq!(redact("https://example.com"), "https://example.com/");
+        assert_eq!(redact("https://example.com:8443/x"), "https://example.com:8443/\u{2026}");
+        assert_eq!(redact("https://[2001:db8::1]/x"), "https://[2001:db8::1]/\u{2026}");
+        assert_eq!(redact("http://example.com/secret"), "(its URL)");
+    }
+
+    #[test]
+    fn time_left_is_capped_and_runs_out() {
+        let soon = Instant::now() + Duration::from_secs(5);
+        assert!(left(soon, 30_000).is_some_and(|ms| ms <= 5_000 && ms > 4_000));
+        assert_eq!(left(soon, 1_000), Some(1_000));
+        assert_eq!(left(Instant::now() - Duration::from_millis(1), 30_000), None);
+    }
+
+    /// A server that accepts the connection and then says nothing stalls the
+    /// TLS handshake; the download must give up at its deadline, not after
+    /// WinHTTP's own 30 s receive timeout.
+    #[test]
+    fn a_silent_server_is_given_up_on_at_the_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().take(4).collect();
+            std::thread::sleep(Duration::from_secs(60));
+            drop(held);
+        });
+        let started = Instant::now();
+        let result = get_within(&format!("https://127.0.0.1:{port}/list"), 1 << 20, Duration::from_secs(2));
+        let took = started.elapsed();
+        assert!(result.is_err(), "{result:?}");
+        assert!(took < Duration::from_secs(6), "took {took:?}: {result:?}");
     }
 
     /// Needs internet access: `cargo test --lib fetch_works -- --ignored`.

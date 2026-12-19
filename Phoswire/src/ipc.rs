@@ -10,19 +10,24 @@ use std::io::{BufRead, BufReader, Write};
 use std::mem::zeroed;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::Foundation::{ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+    ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
     SECURITY_IDENTIFICATION,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
     PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
+use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject, INFINITE};
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use crate::config::{BlocklistInfo, Mode, Rule};
 use crate::conns::AppConnections;
@@ -38,6 +43,12 @@ const PIPE_SDDL: &str = "O:BAG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)";
 /// at the computer.
 const VIEW_PIPE_SDDL: &str = "O:BAG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;IU)";
 const MAX_REQUEST: usize = 64 * 1024;
+/// How long a client has to send its request once connected, and to take
+/// its reply once it is ready. A pipe serves one client at a time, so
+/// without these a client that connected and then did nothing (any
+/// signed-in user can open the viewer pipe) would keep it from all others.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -94,15 +105,15 @@ pub enum Request {
 
 impl Request {
     /// Requests the viewer pipe may answer: they report and change nothing.
+    ///
+    /// `Blocklists` is not among them although it changes nothing: it names
+    /// the files lists were imported from and the URLs they are downloaded
+    /// from, which may hold an access key. Only the elevated blocklists
+    /// window and `phoswire blocklist list` ask for it.
     pub fn read_only(&self) -> bool {
         matches!(
             self,
-            Request::Status
-                | Request::List
-                | Request::Blocked
-                | Request::Connections
-                | Request::Blocklists
-                | Request::BlocklistHits
+            Request::Status | Request::List | Request::Blocked | Request::Connections | Request::BlocklistHits
         )
     }
 }
@@ -303,7 +314,7 @@ fn serve_on(name: &str, sddl: &str, mut handler: impl FnMut(Request) -> Reply) -
     let pipe: HANDLE = unsafe {
         CreateNamedPipeW(
             wide(name).as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
             MAX_REQUEST as u32,
@@ -315,49 +326,149 @@ fn serve_on(name: &str, sddl: &str, mut handler: impl FnMut(Request) -> Reply) -
     if pipe == INVALID_HANDLE_VALUE {
         return Err(format!("cannot create {name} (error {})", last_error()));
     }
+    // Manual reset, as overlapped I/O wants.
+    let event = unsafe { CreateEventW(null(), 1, 0, null()) };
+    if event.is_null() {
+        let e = last_error();
+        unsafe { CloseHandle(pipe) };
+        return Err(format!("cannot serve {name} (error {e})"));
+    }
+    let server = Server { pipe, event };
 
     loop {
-        let connected = unsafe { ConnectNamedPipe(pipe, null_mut()) } != 0 || last_error() == ERROR_PIPE_CONNECTED;
-        if connected {
-            let reply = match read_line(pipe) {
-                Some(line) => match serde_json::from_slice::<Request>(&line) {
+        if server.connect() {
+            // A request that does not arrive in time, or whole, gets no
+            // answer: the client is cut off, so the next one can be served.
+            if let Some(line) = server.read_line(Instant::now() + REQUEST_TIMEOUT) {
+                let reply = match serde_json::from_slice::<Request>(&line) {
                     Ok(req) => handler(req),
                     Err(e) => Reply::Error { message: format!("bad request: {e}") },
-                },
-                None => Reply::Error { message: "incomplete request".into() },
-            };
-            let mut out = serde_json::to_vec(&reply).unwrap_or_default();
-            out.push(b'\n');
-            unsafe {
-                let mut written = 0u32;
-                WriteFile(pipe, out.as_ptr(), out.len() as u32, &mut written, null_mut());
-                FlushFileBuffers(pipe);
+                };
+                let mut out = serde_json::to_vec(&reply).unwrap_or_default();
+                out.push(b'\n');
+                let deadline = Instant::now() + REPLY_TIMEOUT;
+                if server.write_all(&out, deadline) {
+                    // Disconnecting throws away what the client has not read
+                    // yet; let it read the reply and hang up first.
+                    server.wait_for_hangup(deadline);
+                }
             }
-        } else if last_error() != 0 {
-            // Unexpected failure; avoid a hot loop.
-            std::thread::sleep(std::time::Duration::from_millis(200));
+        } else {
+            // Typically a client that left before it was served; avoid a hot
+            // loop should it be anything worse.
+            std::thread::sleep(Duration::from_millis(50));
         }
         unsafe { DisconnectNamedPipe(pipe) };
     }
 }
 
-fn read_line(pipe: HANDLE) -> Option<Vec<u8>> {
-    let mut line = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        let mut read = 0u32;
-        let ok = unsafe { ReadFile(pipe, buf.as_mut_ptr(), buf.len() as u32, &mut read, null_mut()) };
-        if ok == 0 || read == 0 {
+/// The server end of a pipe, used with overlapped I/O so that every read
+/// and write can be given up, and cancelled, once its deadline passes.
+struct Server {
+    pipe: HANDLE,
+    event: HANDLE,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.event);
+            CloseHandle(self.pipe);
+        }
+    }
+}
+
+impl Server {
+    fn overlapped(&self) -> OVERLAPPED {
+        let mut ov: OVERLAPPED = unsafe { zeroed() };
+        ov.hEvent = self.event;
+        unsafe { ResetEvent(self.event) };
+        ov
+    }
+
+    /// Completes the operation that the call returning `started` began on
+    /// `ov`: its byte count, or `None` if it failed or `deadline` came
+    /// first, in which case it is cancelled.
+    ///
+    /// # Safety
+    /// `ov`, and the buffer the operation was given, must be the ones it was
+    /// started with; this returns only once the system is done with both.
+    unsafe fn finish(&self, ov: &mut OVERLAPPED, started: i32, deadline: Option<Instant>) -> Option<u32> {
+        if started == 0 && last_error() != ERROR_IO_PENDING {
             return None;
         }
-        line.extend_from_slice(&buf[..read as usize]);
-        if let Some(end) = line.iter().position(|&b| b == b'\n') {
-            line.truncate(end);
-            return Some(line);
-        }
-        if line.len() > MAX_REQUEST {
+        let wait = match deadline {
+            None => INFINITE,
+            Some(d) => d.saturating_duration_since(Instant::now()).as_millis().min(u128::from(INFINITE - 1)) as u32,
+        };
+        let mut n = 0u32;
+        if WaitForSingleObject(self.event, wait) != WAIT_OBJECT_0 {
+            CancelIoEx(self.pipe, ov);
+            // Wait for the cancellation to land before `ov` and the buffer go.
+            GetOverlappedResult(self.pipe, ov, &mut n, 1);
             return None;
         }
+        (GetOverlappedResult(self.pipe, ov, &mut n, 0) != 0).then_some(n)
+    }
+
+    /// Waits, for as long as it takes, for a client to connect.
+    fn connect(&self) -> bool {
+        unsafe {
+            let mut ov = self.overlapped();
+            let started = ConnectNamedPipe(self.pipe, &mut ov);
+            // Connected between creating (or disconnecting) the pipe and now.
+            if started == 0 && last_error() == ERROR_PIPE_CONNECTED {
+                return true;
+            }
+            self.finish(&mut ov, started, None).is_some()
+        }
+    }
+
+    fn read(&self, buf: &mut [u8], deadline: Instant) -> Option<usize> {
+        unsafe {
+            let mut ov = self.overlapped();
+            let started = ReadFile(self.pipe, buf.as_mut_ptr(), buf.len() as u32, null_mut(), &mut ov);
+            self.finish(&mut ov, started, Some(deadline)).map(|n| n as usize)
+        }
+    }
+
+    /// One request line, without its newline, if all of it arrives in time.
+    fn read_line(&self, deadline: Instant) -> Option<Vec<u8>> {
+        let mut line = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let read = self.read(&mut buf, deadline).filter(|&n| n > 0)?;
+            line.extend_from_slice(&buf[..read]);
+            if let Some(end) = line.iter().position(|&b| b == b'\n') {
+                line.truncate(end);
+                return Some(line);
+            }
+            if line.len() > MAX_REQUEST {
+                return None;
+            }
+        }
+    }
+
+    fn write_all(&self, mut data: &[u8], deadline: Instant) -> bool {
+        while !data.is_empty() {
+            let written = unsafe {
+                let mut ov = self.overlapped();
+                let started = WriteFile(self.pipe, data.as_ptr(), data.len() as u32, null_mut(), &mut ov);
+                self.finish(&mut ov, started, Some(deadline))
+            };
+            match written {
+                Some(n) if n > 0 => data = &data[n as usize..],
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Waits until the client closes its end (a read then fails), or
+    /// `deadline`. Anything more it sends is ignored.
+    fn wait_for_hangup(&self, deadline: Instant) {
+        let mut buf = [0u8; 512];
+        while self.read(&mut buf, deadline).is_some_and(|n| n > 0) {}
     }
 }
 
@@ -414,6 +525,65 @@ mod tests {
         }
     }
 
+    /// A client that connects and then says nothing is cut off after
+    /// `REQUEST_TIMEOUT`, and the next client is served.
+    #[test]
+    fn a_silent_client_does_not_keep_the_pipe() {
+        use std::io::Read;
+        let name = format!("{VIEW_PIPE_NAME}-silent-{}", std::process::id());
+        let sddl = VIEW_PIPE_SDDL.trim_start_matches("O:BAG:SY");
+        let server = name.clone();
+        std::thread::spawn(move || serve_on(&server, sddl, |_| Reply::Done { message: "seen".into() }));
+        std::thread::sleep(Duration::from_millis(300));
+        let open = || std::fs::OpenOptions::new().read(true).write(true).open(&name);
+
+        let mut silent = open().expect("first client");
+        std::thread::sleep(REQUEST_TIMEOUT + Duration::from_secs(1));
+        let mut rest = Vec::new();
+        // Disconnected without an answer: reading ends at once, empty.
+        let _ = silent.read_to_end(&mut rest);
+        assert!(rest.is_empty(), "{:?}", String::from_utf8_lossy(&rest));
+
+        let mut next = open().expect("the pipe must be free again");
+        next.write_all(b"{\"cmd\":\"list\"}\n").unwrap();
+        let mut reply = String::new();
+        BufReader::new(next).read_line(&mut reply).unwrap();
+        assert!(reply.contains("seen"), "{reply}");
+    }
+
+    /// A client that sends a request but never reads the answer is let go
+    /// once `REPLY_TIMEOUT` passes, even when the answer does not fit the
+    /// pipe's buffer.
+    #[test]
+    fn a_client_that_never_reads_does_not_keep_the_pipe() {
+        let name = format!("{VIEW_PIPE_NAME}-unread-{}", std::process::id());
+        let sddl = VIEW_PIPE_SDDL.trim_start_matches("O:BAG:SY");
+        let server = name.clone();
+        let big = "x".repeat(4 * MAX_REQUEST);
+        std::thread::spawn(move || serve_on(&server, sddl, move |_| Reply::Done { message: big.clone() }));
+        std::thread::sleep(Duration::from_millis(300));
+        let open = || std::fs::OpenOptions::new().read(true).write(true).open(&name);
+
+        let mut idle = open().expect("first client");
+        idle.write_all(b"{\"cmd\":\"list\"}\n").unwrap();
+        let started = Instant::now();
+        let next = loop {
+            match open() {
+                Ok(pipe) => break pipe,
+                Err(e) if e.raw_os_error() == Some(231) && started.elapsed() < REPLY_TIMEOUT * 2 => {
+                    std::thread::sleep(Duration::from_millis(100))
+                }
+                Err(e) => panic!("pipe still taken after {:?}: {e}", started.elapsed()),
+            }
+        };
+        drop(idle);
+        let mut next = next;
+        next.write_all(b"{\"cmd\":\"list\"}\n").unwrap();
+        let mut reply = String::new();
+        BufReader::new(next).read_line(&mut reply).unwrap();
+        assert!(reply.len() > 4 * MAX_REQUEST, "{}", reply.len());
+    }
+
     #[test]
     fn only_requests_that_change_nothing_are_read_only() {
         assert!(Request::Status.read_only());
@@ -424,7 +594,8 @@ mod tests {
         assert!(!Request::RemoveIndex { index: 1 }.read_only());
         assert!(!Request::Remove { path: "x".into(), service: None }.read_only());
         assert!(!Request::SetMode { mode: Mode::Learning, hours: None }.read_only());
-        assert!(Request::Blocklists.read_only());
+        // Changes nothing, but names import paths and download URLs.
+        assert!(!Request::Blocklists.read_only());
         assert!(Request::BlocklistHits.read_only());
         assert!(!Request::ClearBlocklistHits.read_only());
         assert!(!Request::BlocklistAdd { name: "x".into(), path: Some("y".into()), url: None }.read_only());
