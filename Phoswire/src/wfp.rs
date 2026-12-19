@@ -28,7 +28,7 @@ use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
 use crate::blocklist::Net;
 use crate::config::{self, Config, Mode, Rule, SYSTEM_APP};
-use crate::win::{self, wide, IPPROTO_ICMPV6, IPPROTO_UDP};
+use crate::win::{self, wide, IPPROTO_ICMPV6, IPPROTO_TCP, IPPROTO_UDP};
 
 const SUBLAYER_KEY: GUID = GUID::from_u128(0x7068_6f73_7769_7265_a1f0_3c5d_9e2b_4a61);
 const BLOCKLIST_SUBLAYER_KEY: GUID = GUID::from_u128(0x7068_6f73_7769_7265_b10c_3c5d_9e2b_4a61);
@@ -100,6 +100,24 @@ impl FilterSpec {
     fn permit(name: impl Into<String>, layer: Layer, weight: u8, conds: Vec<Cond>) -> Self {
         FilterSpec { name: name.into(), layer, permit: true, weight, conds }
     }
+}
+
+/// What lets the service download blocklists while a download runs, and
+/// only then: TCP to port 443, from this executable, running as this
+/// account. A permanent permit for `phoswire.exe` would be a way out for
+/// anything able to start a copy of it and inject code into that copy.
+pub fn fetch_permit(app: Vec<u8>, user_sd: Vec<u8>) -> Vec<FilterSpec> {
+    Layer::OUTBOUND
+        .iter()
+        .map(|&layer| {
+            FilterSpec::permit(
+                "Phoswire: blocklist download",
+                layer,
+                W_ESSENTIAL,
+                vec![Cond::App(app.clone()), Cond::UserSd(user_sd.clone()), Cond::Protocol(IPPROTO_TCP), Cond::RemotePort(443)],
+            )
+        })
+        .collect()
 }
 
 /// One outbound block per network, for the blocklist sublayer. Inbound is
@@ -387,6 +405,8 @@ pub struct Engine {
     blocklist_ids: Vec<u64>,
     blocklist_set: HashSet<u64>,
     blocklist_specs: Vec<FilterSpec>,
+    /// The download permit, while a download runs (see [`fetch_permit`]).
+    fetch_ids: Vec<u64>,
     /// Run-time layer ids, as reported in net events.
     layer_ids: Vec<(u16, Layer)>,
 }
@@ -435,6 +455,7 @@ impl Engine {
                 blocklist_ids: Vec::new(),
                 blocklist_set: HashSet::new(),
                 blocklist_specs: Vec::new(),
+                fetch_ids: Vec::new(),
                 layer_ids: Vec::new(),
             };
 
@@ -537,6 +558,18 @@ impl Engine {
 
     pub fn is_blocklist(&self, filter_id: u64) -> bool {
         self.blocklist_set.contains(&filter_id)
+    }
+
+    /// Installs `specs` (from [`fetch_permit`]) as the download permit, or
+    /// with `&[]` removes it. Kept apart from the whitelist's filters, so a
+    /// whitelist change during a download neither drops nor keeps it.
+    pub fn set_fetch_permit(&mut self, specs: &[FilterSpec]) -> Result<(), String> {
+        self.fetch_ids = self.replace(SUBLAYER_KEY, &self.fetch_ids, specs)?;
+        Ok(())
+    }
+
+    pub fn is_fetch_permit(&self, filter_id: u64) -> bool {
+        self.fetch_ids.contains(&filter_id)
     }
 
     /// Whether blocklist filters have gone from the engine. Asking about
@@ -1024,6 +1057,41 @@ mod tests {
         assert!(!reach(), "the blocklist should have overridden the app permit");
         engine.apply_blocklist(&[]).unwrap();
         assert!(reach(), "removing the blocklist should restore access");
+    }
+
+    #[test]
+    fn the_download_permit_is_narrow() {
+        let specs = fetch_permit(vec![1, 2], vec![3, 4]);
+        assert_eq!(specs.len(), 2);
+        for spec in &specs {
+            assert!(spec.permit && !spec.layer.is_inbound());
+            for want in [Cond::App(vec![1, 2]), Cond::UserSd(vec![3, 4]), Cond::Protocol(IPPROTO_TCP), Cond::RemotePort(443)] {
+                assert!(spec.conds.contains(&want), "{want:?}");
+            }
+            assert_eq!(spec.conds.len(), 4);
+        }
+    }
+
+    /// Needs an elevated prompt and internet access:
+    /// `cargo test --lib download_permit_opens -- --ignored --nocapture`.
+    /// With everything blocked, the permit lets this binary download over
+    /// HTTPS, and nothing once it is removed.
+    #[test]
+    #[ignore]
+    fn download_permit_opens_https_only_while_installed() {
+        let mut engine = Engine::open().expect("run elevated");
+        let block: Vec<FilterSpec> = Layer::OUTBOUND
+            .iter()
+            .map(|&layer| FilterSpec { name: "Phoswire test: default block".into(), layer, permit: false, weight: W_BLOCK, conds: vec![] })
+            .collect();
+        engine.apply(&block).unwrap();
+        let fetch = || crate::fetch::get("https://example.com/", 1 << 20);
+        assert!(fetch().is_err(), "everything should be blocked");
+        let me = app_id(&std::env::current_exe().unwrap().to_string_lossy()).unwrap();
+        engine.set_fetch_permit(&fetch_permit(me, win::own_user_sd().unwrap())).unwrap();
+        fetch().expect("the permit should let the download through");
+        engine.set_fetch_permit(&[]).unwrap();
+        assert!(fetch().is_err(), "removing the permit should block again");
     }
 
     /// Needs an elevated prompt: `cargo test --lib blocklist_scale -- --ignored --nocapture`.

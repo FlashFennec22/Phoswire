@@ -267,15 +267,38 @@ pub struct Config {
 }
 
 /// An imported IP blocklist.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlocklistInfo {
     pub name: String,
-    /// The file it was imported from.
+    /// Where it came from: a file, a URL, or a built-in list's title.
     pub source: String,
-    /// Unix seconds of the last import.
+    /// Unix seconds of the last import or successful download.
     pub updated: u64,
     /// Networks kept after cleaning and merging.
     pub entries: usize,
+    /// A built-in list (see [`crate::blocklist::PRESETS`]), downloaded daily.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    /// A list downloaded daily from this `https://` URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Unix seconds of the last download attempt, successful or not.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub checked: u64,
+    /// Copyright and date that came with the data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
+impl BlocklistInfo {
+    /// True for a list Phoswire downloads by itself.
+    pub fn downloaded(&self) -> bool {
+        self.preset.is_some() || self.url.is_some()
+    }
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Default for Config {
@@ -653,11 +676,17 @@ mod tests {
         assert!(cfg.blocklists.is_empty());
         assert!(!serde_json::to_string(&cfg).unwrap().contains("blocklists"));
         let with = Config {
-            blocklists: vec![BlocklistInfo { name: "a".into(), source: r"C:\a.netset".into(), updated: 1, entries: 2 }],
+            blocklists: vec![BlocklistInfo { name: "a".into(), source: r"C:\a.netset".into(), updated: 1, entries: 2, ..Default::default() }],
             ..Config::default()
         };
         let back: Config = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
         assert_eq!(back.blocklists, with.blocklists);
+        // Imported lists save no download fields.
+        assert!(!serde_json::to_string(&with).unwrap().contains("checked"));
+        // As saved by 0.7 builds, before lists could be downloaded.
+        let old: BlocklistInfo =
+            serde_json::from_str(r#"{"name":"a","source":"C:\\a.netset","updated":1,"entries":2}"#).unwrap();
+        assert!(!old.downloaded() && old.checked == 0);
     }
 
     #[test]

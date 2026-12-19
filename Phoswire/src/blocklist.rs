@@ -234,6 +234,138 @@ fn sibling_parent(a: &Net, b: &Net) -> Option<Net> {
     (to_u128(a.addr).0 == pa && to_u128(b.addr).0 == pa | half).then_some(parent)
 }
 
+// ---------------------------------------------------------------------------
+// Downloaded lists
+// ---------------------------------------------------------------------------
+
+/// How long a downloaded list is kept before it is fetched again.
+pub const REFRESH_SECS: u64 = 24 * 3600;
+/// The shortest gap between two downloads of one URL, scheduled or asked
+/// for. Spamhaus asks for at least an hour between automated downloads.
+pub const MIN_INTERVAL_SECS: u64 = 3600;
+/// Largest download accepted per URL.
+pub const MAX_DOWNLOAD: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// One address or CIDR per line (FireHOL `.netset`/`.ipset` and similar).
+    Netset,
+    /// Spamhaus's line-per-record JSON, ending in a metadata record.
+    SpamhausJson,
+}
+
+/// A list Phoswire knows where to download.
+pub struct Preset {
+    pub name: &'static str,
+    pub title: &'static str,
+    pub urls: &'static [&'static str],
+    pub format: Format,
+    /// Shown with the list, as the source asks.
+    pub credit: &'static str,
+}
+
+pub const PRESETS: &[Preset] = &[Preset {
+    name: "spamhaus_drop",
+    title: "Spamhaus DROP (IPv4 and IPv6)",
+    urls: &["https://www.spamhaus.org/drop/drop_v4.json", "https://www.spamhaus.org/drop/drop_v6.json"],
+    format: Format::SpamhausJson,
+    credit: "Data from the Spamhaus DROP list, courtesy of The Spamhaus Project (https://www.spamhaus.org/drop/); \
+             terms: https://www.spamhaus.org/drop/terms/",
+}];
+
+pub fn preset(name: &str) -> Option<&'static Preset> {
+    PRESETS.iter().find(|p| p.name == name)
+}
+
+/// The networks in a Spamhaus DROP JSON file, as netset text, and the
+/// file's copyright and date, which Spamhaus asks to keep with the data.
+///
+/// The file is refused unless it ends in its metadata record and holds as
+/// many records as that says, so a cut-off download is never taken for a
+/// shorter list.
+pub fn spamhaus_json(body: &str) -> Result<(String, String), String> {
+    let mut text = String::new();
+    let mut records = 0u64;
+    let mut meta = None;
+    for (i, line) in body.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let record: serde_json::Value =
+            serde_json::from_str(line).map_err(|e| format!("line {} is not a JSON record ({e})", i + 1))?;
+        match record.get("type").and_then(|t| t.as_str()) {
+            Some("metadata") => {
+                meta = Some(record);
+                continue;
+            }
+            // Other kinds of record carry no network to block.
+            Some(_) => {}
+            None => {
+                let cidr = record
+                    .get("cidr")
+                    .and_then(|c| c.as_str())
+                    .ok_or_else(|| format!("line {} has no `cidr`", i + 1))?;
+                text.push_str(cidr);
+                text.push('\n');
+            }
+        }
+        records += 1;
+    }
+    let meta = meta.ok_or("the file has no metadata record, so the download is incomplete")?;
+    if let Some(expected) = meta.get("records").and_then(|r| r.as_u64()) {
+        if expected != records {
+            return Err(format!("the file says it holds {expected} records but has {records}; incomplete download"));
+        }
+    }
+    let copyright = meta.get("copyright").and_then(|c| c.as_str()).unwrap_or("(c) The Spamhaus Project");
+    let notice = match meta.get("timestamp").and_then(|t| t.as_u64()) {
+        Some(t) => format!("{copyright}; list dated {} UTC", utc_date(t)),
+        None => copyright.to_string(),
+    };
+    Ok((text, notice))
+}
+
+/// `YYYY-MM-DD HH:MM` for Unix seconds.
+pub fn utc_date(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let (hour, minute) = ((secs % 86_400) / 3600, (secs % 3600) / 60);
+    // Howard Hinnant's days-to-civil algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
+/// Whether a download may replace a list of `old` entries with `new`. A
+/// list that suddenly shrinks or balloons is more likely broken, or
+/// tampered with, than real, so it is held back until confirmed with
+/// `--force`.
+pub fn check_update(old: usize, new: usize) -> Result<(), String> {
+    if old >= 10 && new < old / 2 {
+        return Err(format!("the new copy has {new} entries, less than half of the {old} in force"));
+    }
+    if old >= 100 && new > old * 3 {
+        return Err(format!("the new copy has {new} entries, more than three times the {old} in force"));
+    }
+    Ok(())
+}
+
+/// When a downloaded list is next due: a day after the last successful
+/// download, spread over the following hour so that installs do not all
+/// ask at once, and never within an hour of the last attempt.
+pub fn next_check(name: &str, updated: u64, checked: u64) -> u64 {
+    // FNV-1a: a stable spread per list.
+    let spread = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+    (updated + REFRESH_SECS + spread % MIN_INTERVAL_SECS).max(checked + MIN_INTERVAL_SECS)
+}
+
 /// True for a name that is safe to use as a file name and on the command
 /// line: 1 to 64 letters, digits, `-` and `_`.
 pub fn valid_name(name: &str) -> bool {
@@ -250,8 +382,12 @@ pub fn file(name: &str) -> PathBuf {
 }
 
 /// The cleaned list as saved: a header and one network per line.
-pub fn render(name: &str, source: &str, nets: &[Net]) -> String {
-    let mut out = format!("# Phoswire blocklist `{name}`, cleaned from {source}\n# {} entries\n", nets.len());
+pub fn render(name: &str, source: &str, notice: Option<&str>, nets: &[Net]) -> String {
+    let mut out = format!("# Phoswire blocklist `{name}`, cleaned from {source}\n");
+    if let Some(notice) = notice {
+        out.push_str(&format!("# {notice}\n"));
+    }
+    out.push_str(&format!("# {} entries\n", nets.len()));
     for net in nets {
         out.push_str(&net.to_string());
         out.push('\n');
@@ -396,8 +532,67 @@ not-an-address
     #[test]
     fn saved_lists_read_back_the_same() {
         let parsed = parse("5.188.10.0/23\n2a0b:4340::/32\n1.2.3.4\n");
-        let again = parse(&render("test", r"C:\lists\x.netset", &parsed.nets));
+        let again = parse(&render("test", r"C:\lists\x.netset", Some("(c) someone; dated today"), &parsed.nets));
         assert_eq!(parsed, again);
+    }
+
+    const DROP_SAMPLE: &str = r#"{"cidr":"1.10.16.0/20","sblid":"SBL256894","rir":"apnic"}
+{"cidr":"1.19.0.0/16","sblid":"SBL434604","rir":"apnic"}
+{"cidr":"2001:678:254::/48","sblid":"SBL697648","rir":"ripencc"}
+{"type":"metadata","timestamp":1797596804,"size":200,"records":3,"copyright":"(c) 2026 The Spamhaus Project SLU","terms":"https://www.spamhaus.org/drop/terms/"}
+"#;
+
+    #[test]
+    fn spamhaus_json_is_read_with_its_notice() {
+        let (text, notice) = spamhaus_json(DROP_SAMPLE).unwrap();
+        assert_eq!(text, "1.10.16.0/20\n1.19.0.0/16\n2001:678:254::/48\n");
+        assert_eq!(notice, "(c) 2026 The Spamhaus Project SLU; list dated 2026-12-18 12:26 UTC");
+        assert_eq!(parse(&text).nets.len(), 3);
+    }
+
+    #[test]
+    fn incomplete_spamhaus_downloads_are_refused() {
+        // Cut off before the metadata record.
+        let cut: String = DROP_SAMPLE.lines().take(2).map(|l| format!("{l}\n")).collect();
+        assert!(spamhaus_json(&cut).unwrap_err().contains("incomplete"));
+        // A record lost from the middle.
+        let lost: String = DROP_SAMPLE.lines().enumerate().filter(|(i, _)| *i != 1).map(|(_, l)| format!("{l}\n")).collect();
+        assert!(spamhaus_json(&lost).unwrap_err().contains("incomplete"));
+        // Cut off mid-record.
+        assert!(spamhaus_json(&DROP_SAMPLE[..DROP_SAMPLE.len() - 40]).is_err());
+        assert!(spamhaus_json("<html>Service unavailable</html>").is_err());
+        assert!(spamhaus_json("").is_err());
+    }
+
+    #[test]
+    fn dates_are_formatted_in_utc() {
+        assert_eq!(utc_date(0), "1970-01-01 00:00");
+        assert_eq!(utc_date(951_782_400), "2000-02-29 00:00");
+        assert_eq!(utc_date(1_797_596_804), "2026-12-18 12:26");
+    }
+
+    #[test]
+    fn sudden_changes_in_size_are_held_back() {
+        assert!(check_update(1800, 1700).is_ok());
+        assert!(check_update(1800, 1000).is_ok());
+        assert!(check_update(1800, 899).is_err());
+        assert!(check_update(1800, 5400).is_ok());
+        assert!(check_update(1800, 5401).is_err());
+        // Tiny lists swing a lot; ratios mean little there.
+        assert!(check_update(4, 1).is_ok());
+        assert!(check_update(50, 400).is_ok());
+    }
+
+    #[test]
+    fn downloads_are_spaced_out() {
+        let day = REFRESH_SECS;
+        let next = next_check("spamhaus_drop", 1_000_000, 1_000_000);
+        assert!((1_000_000 + day..1_000_000 + day + MIN_INTERVAL_SECS).contains(&next), "{next}");
+        assert_eq!(next, next_check("spamhaus_drop", 1_000_000, 1_000_000), "stable");
+        // A failed attempt long after the last success waits an hour, not a day.
+        assert_eq!(next_check("x", 1_000_000, 2_000_000), 2_000_000 + MIN_INTERVAL_SECS);
+        assert!(preset("spamhaus_drop").unwrap().urls.iter().all(|u| crate::fetch::parse_https(u).is_ok()));
+        assert!(preset("nope").is_none());
     }
 
     /// Reports what importing a real list keeps and drops:
@@ -407,7 +602,12 @@ not-an-address
     #[ignore]
     fn real_list() {
         let path = std::env::var("PHOSWIRE_LIST").expect("set PHOSWIRE_LIST to a list file");
-        let text = std::fs::read_to_string(&path).unwrap();
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        if path.ends_with(".json") {
+            let (nets, notice) = spamhaus_json(&text).unwrap();
+            println!("{notice}");
+            text = nets;
+        }
         let lines = text.lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')).count();
         let parsed = parse(&text);
         println!(

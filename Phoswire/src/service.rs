@@ -47,6 +47,12 @@ const RULE_REFRESH: Duration = Duration::from_secs(60);
 /// The soonest the whitelist is resolved again after a whitelisted program
 /// was blocked anyway.
 const REFRESH_MIN: Duration = Duration::from_secs(10);
+/// How long after starting the first scheduled blocklist download may run.
+const FETCH_START_DELAY: Duration = Duration::from_secs(120);
+/// How often downloaded blocklists are checked for being due.
+const FETCH_POLL: Duration = Duration::from_secs(60);
+/// A downloaded list this old earns a warning in `status`.
+const STALE_SECS: u64 = 3 * 86_400;
 
 /// The version pattern to trust in place of `path`, if `path` is in a
 /// versioned folder and only administrators can add versions next to it.
@@ -147,6 +153,24 @@ pub struct Core {
     blocklist_error: Option<String>,
     /// Blocklists in the config whose addresses could not be read.
     blocklist_problems: Vec<String>,
+    /// Downloaded lists whose last download failed, and why.
+    fetch_errors: HashMap<String, String>,
+    /// URL -> Unix seconds of the last download attempt, so that no source
+    /// is asked more often than it allows, however the requests come.
+    last_fetch: HashMap<String, u64>,
+}
+
+/// A download to do for one list.
+pub struct FetchJob {
+    /// The list as it will be recorded; `updated`, `checked`, `entries` and
+    /// `notice` are filled in from the download.
+    info: BlocklistInfo,
+    urls: Vec<String>,
+    format: blocklist::Format,
+    /// Asked for with `blocklist add`, so the list may not exist yet.
+    adding: bool,
+    /// Skip the check for a sudden change in size.
+    force: bool,
 }
 
 impl Core {
@@ -241,7 +265,18 @@ impl Core {
             blocklist_hits: HashMap::new(),
             blocklist_error: None,
             blocklist_problems: Vec::new(),
+            fetch_errors: HashMap::new(),
+            last_fetch: HashMap::new(),
         };
+        // Carried over from before the restart, so a restart is no way
+        // round the minimum interval.
+        for info in core.cfg.blocklists.iter().filter(|b| b.downloaded()) {
+            if let Ok(job) = core.job_for(info, false, false) {
+                for url in job.urls {
+                    core.last_fetch.insert(url, info.checked);
+                }
+            }
+        }
         core.load_blocklists();
         let (specs, warnings) = wfp::build_policy(&core.cfg);
         core.install(&specs, warnings)?;
@@ -411,6 +446,17 @@ impl Core {
                     ));
                 }
                 warnings.extend(self.blocklist_problems.iter().cloned());
+                let now = config::now();
+                for b in self.cfg.blocklists.iter().filter(|b| b.downloaded()) {
+                    let since = format!("the copy from {} UTC stays in force", blocklist::utc_date(b.updated));
+                    match self.fetch_errors.get(&b.name) {
+                        Some(e) => warnings.push(format!("blocklist `{}`: the last download failed ({e}); {since}", b.name)),
+                        None if now.saturating_sub(b.updated) > STALE_SECS => {
+                            warnings.push(format!("blocklist `{}` has not been updated for {} days; {since}", b.name, now.saturating_sub(b.updated) / 86_400))
+                        }
+                        None => {}
+                    }
+                }
                 if let (true, Some(e)) = (self.learning_overdue(), &self.expire_error) {
                     warnings.push(format!(
                         "the learning period is over but switching to normal failed, so outbound traffic is \
@@ -530,7 +576,12 @@ impl Core {
             Request::Connections => {
                 Ok(Reply::Connections { mode: self.cfg.mode, apps: conns::collect(&self.cfg.rules) })
             }
-            Request::BlocklistAdd { name, path } => self.add_blocklist(name, path),
+            Request::BlocklistAdd { name, path: Some(path), url: None } => self.add_blocklist(name, path),
+            Request::BlocklistAdd { path: Some(_), url: Some(_), .. } => Err("give a file or --url, not both".into()),
+            // Downloads are run by `answer`, which does not hold the lock meanwhile.
+            Request::BlocklistAdd { path: None, .. } | Request::BlocklistUpdate { .. } => {
+                Err("downloads are not handled here".into())
+            }
             Request::BlocklistRemove { name } => self.remove_blocklist(&name),
             Request::Blocklists => {
                 Ok(Reply::Blocklists { lists: self.cfg.blocklists.clone(), filters: self.engine.blocklist_count() })
@@ -562,12 +613,23 @@ impl Core {
         }
         let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
         let parsed = blocklist::parse(&String::from_utf8_lossy(&bytes));
+        let info = BlocklistInfo { name, source: path, updated: config::now(), entries: parsed.nets.len(), ..Default::default() };
+        self.install_list(info, &parsed).map(|message| Reply::Done { message })
+    }
+
+    /// Puts `parsed` in force as the list `info` describes, adding it or
+    /// replacing the list of that name. The cleaned list is written next to
+    /// the config under a temporary name, the filters are changed, and only
+    /// then does the file take its real name, so a failure at any step
+    /// leaves the previous list in force.
+    fn install_list(&mut self, info: BlocklistInfo, parsed: &blocklist::Parsed) -> Result<String, String> {
+        let name = info.name.clone();
         let dropped = format!(
             "{} private or reserved, {} broader than /8 or /16, {} lines not an address",
             parsed.reserved, parsed.too_broad, parsed.invalid
         );
         if parsed.nets.is_empty() {
-            return Err(format!("{path} has no usable entries ({dropped})"));
+            return Err(format!("{} has no usable entries ({dropped})", info.source));
         }
 
         let mut lists = self.lists.clone();
@@ -589,11 +651,10 @@ impl Core {
         if save {
             std::fs::create_dir_all(blocklist::dir()).map_err(|e| format!("creating {}: {e}", blocklist::dir().display()))?;
             let _ = std::fs::remove_file(&tmp);
-            write_new(&tmp, blocklist::render(&name, &path, &parsed.nets).as_bytes())
+            write_new(&tmp, blocklist::render(&name, &info.source, info.notice.as_deref(), &parsed.nets).as_bytes())
                 .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
         }
 
-        let info = BlocklistInfo { name: name.clone(), source: path.clone(), updated: config::now(), entries: parsed.nets.len() };
         let mut new = self.cfg.clone();
         let replaced = match new.blocklists.iter_mut().find(|b| b.name == name) {
             Some(b) => {
@@ -621,15 +682,14 @@ impl Core {
             })?;
         }
         result?;
-        log(&format!("blocklist {name}: {} entries from {path} ({dropped})", parsed.nets.len()));
-        Ok(Reply::Done {
-            message: format!(
-                "blocklist `{name}` {}: {} entries from {path}\ndropped: {dropped}\nall blocklists: {} filters",
-                if replaced { "updated" } else { "added" },
-                parsed.nets.len(),
-                self.engine.blocklist_count()
-            ),
-        })
+        log(&format!("blocklist {name}: {} entries from {} ({dropped})", parsed.nets.len(), info.source));
+        Ok(format!(
+            "blocklist `{name}` {}: {} entries from {}\ndropped: {dropped}\nall blocklists: {} filters",
+            if replaced { "updated" } else { "added" },
+            parsed.nets.len(),
+            info.source,
+            self.engine.blocklist_count()
+        ))
     }
 
     fn remove_blocklist(&mut self, name: &str) -> Result<Reply, String> {
@@ -646,12 +706,156 @@ impl Core {
             return Err(result.unwrap_err());
         }
         self.blocklist_problems.retain(|p| !p.starts_with(&format!("blocklist `{name}` ")));
+        self.fetch_errors.remove(name);
         if self.storage_problem.is_none() {
             let _ = std::fs::remove_file(blocklist::file(name));
         }
         result?;
         log(&format!("blocklist {name} removed"));
         Ok(Reply::Done { message: format!("removed blocklist `{name}`") })
+    }
+
+    /// What to download for a list in the config.
+    fn job_for(&self, info: &BlocklistInfo, adding: bool, force: bool) -> Result<FetchJob, String> {
+        let (urls, format) = match (&info.preset, &info.url) {
+            (Some(name), _) => {
+                let p = blocklist::preset(name)
+                    .ok_or_else(|| format!("blocklist `{}`: this version of Phoswire has no built-in list `{name}`", info.name))?;
+                (p.urls.iter().map(|u| u.to_string()).collect(), p.format)
+            }
+            (None, Some(url)) => (vec![url.clone()], blocklist::Format::Netset),
+            (None, None) => return Err(format!("blocklist `{}` was imported from a file, not downloaded", info.name)),
+        };
+        Ok(FetchJob { info: info.clone(), urls, format, adding, force })
+    }
+
+    /// The download `blocklist add` asks for: from `url`, or with none the
+    /// built-in list called `name`.
+    fn add_job(&self, name: &str, url: Option<String>) -> Result<FetchJob, String> {
+        if !blocklist::valid_name(name) {
+            return Err(format!("`{name}` is not a usable name: use 1 to 64 letters, digits, `-` and `_`"));
+        }
+        let info = match url {
+            Some(url) => {
+                crate::fetch::parse_https(&url)?;
+                BlocklistInfo { name: name.into(), source: url.clone(), url: Some(url), ..Default::default() }
+            }
+            None => {
+                let p = blocklist::preset(name).ok_or_else(|| {
+                    let known: Vec<_> = blocklist::PRESETS.iter().map(|p| p.name).collect();
+                    format!("give a file or --url for `{name}`; built-in lists: {}", known.join(", "))
+                })?;
+                BlocklistInfo { name: name.into(), source: p.title.into(), preset: Some(p.name.into()), ..Default::default() }
+            }
+        };
+        // An explicit add replaces whatever list had the name, at any size.
+        self.job_for(&info, true, true)
+    }
+
+    /// The downloads `blocklist update` asks for: one list, or every
+    /// downloaded list.
+    fn update_jobs(&self, name: Option<&str>, force: bool) -> Result<Vec<FetchJob>, String> {
+        match name {
+            Some(name) => {
+                let info = self.cfg.blocklists.iter().find(|b| b.name == name).ok_or_else(|| format!("no blocklist `{name}`"))?;
+                Ok(vec![self.job_for(info, false, force)?])
+            }
+            None => {
+                let jobs: Vec<_> = self
+                    .cfg
+                    .blocklists
+                    .iter()
+                    .filter(|b| b.downloaded())
+                    .filter_map(|b| self.job_for(b, false, force).ok())
+                    .collect();
+                if jobs.is_empty() {
+                    return Err("no blocklist is downloaded; add one with `phoswire blocklist add spamhaus_drop`".into());
+                }
+                Ok(jobs)
+            }
+        }
+    }
+
+    /// Downloaded lists whose day is up.
+    fn due_jobs(&self, now: u64) -> Vec<FetchJob> {
+        if self.stopped || self.cfg.mode == Mode::Disabled {
+            return Vec::new();
+        }
+        self.cfg
+            .blocklists
+            .iter()
+            .filter(|b| b.downloaded() && now >= blocklist::next_check(&b.name, b.updated, b.checked))
+            .filter_map(|b| self.job_for(b, false, false).ok())
+            .collect()
+    }
+
+    /// Why `job` may not be downloaded yet, if it may not.
+    fn too_soon(&self, job: &FetchJob, now: u64) -> Option<String> {
+        let last = job.urls.iter().filter_map(|u| self.last_fetch.get(u)).max().copied()?;
+        let wait = (last + blocklist::MIN_INTERVAL_SECS).checked_sub(now).filter(|&w| w > 0)?;
+        Some(format!(
+            "blocklist `{}` was downloaded {} min ago; its source is asked at most once an hour, so try again in {} min",
+            job.info.name,
+            (now - last) / 60,
+            wait.div_ceil(60)
+        ))
+    }
+
+    fn open_fetch_permit(&mut self) -> Result<(), String> {
+        let exe = std::env::current_exe().map_err(|e| format!("cannot find this program's path: {e}"))?;
+        let app = wfp::app_id(&exe.to_string_lossy())?;
+        let specs = wfp::fetch_permit(app, win::own_user_sd()?);
+        self.engine.set_fetch_permit(&specs)
+    }
+
+    fn close_fetch_permit(&mut self) {
+        if let Err(e) = self.engine.set_fetch_permit(&[]) {
+            // Not left behind for long: the next download replaces it, and
+            // it goes with the rest when the service stops.
+            log(&format!("removing the blocklist download permit failed: {e}"));
+        }
+    }
+
+    /// Puts a finished download in force, or records why it failed. A
+    /// failed download leaves the list in force as it was.
+    fn finish_fetch(&mut self, job: FetchJob, downloaded: Result<(blocklist::Parsed, Option<String>), String>) -> Result<String, String> {
+        let name = job.info.name.clone();
+        let now = config::now();
+        let existing = self.cfg.blocklists.iter().find(|b| b.name == name).cloned();
+        if self.stopped {
+            return Err(format!("blocklist `{name}`: the service is stopping"));
+        }
+        if existing.is_none() && !job.adding {
+            return Err(format!("blocklist `{name}` was removed during the download"));
+        }
+        let result = downloaded.and_then(|(parsed, notice)| {
+            if let (Some(old), false) = (&existing, job.force) {
+                blocklist::check_update(old.entries, parsed.nets.len()).map_err(|e| {
+                    format!("{e}; the list in force stays (`phoswire blocklist update --force {name}` accepts the new copy)")
+                })?;
+            }
+            let info = BlocklistInfo { updated: now, checked: now, entries: parsed.nets.len(), notice, ..job.info.clone() };
+            self.install_list(info, &parsed)
+        });
+        match &result {
+            Ok(_) => {
+                self.fetch_errors.remove(&name);
+            }
+            Err(e) => {
+                log(&format!("downloading blocklist {name} failed: {e}"));
+                self.fetch_errors.insert(name.clone(), e.clone());
+                // Remember the attempt, so the next one waits an hour.
+                if let Some(b) = self.cfg.blocklists.iter_mut().find(|b| b.name == name) {
+                    b.checked = now;
+                    if self.storage_problem.is_none() {
+                        if let Err(e) = self.cfg.save() {
+                            log(&format!("saving the config failed: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+        result
     }
 
     fn remove_at(&mut self, index: usize) -> Result<Reply, String> {
@@ -690,6 +894,10 @@ impl Core {
             self.counters.allow_events += 1;
         } else {
             self.counters.drop_events += 1;
+        }
+        if ev.allowed && self.engine.is_fetch_permit(ev.filter_id) {
+            // Our own download: never something for learning mode to whitelist.
+            return;
         }
         if !ev.allowed && self.engine.is_blocklist(ev.filter_id) {
             // Before the checks below: a hit is worth recording even when
@@ -880,7 +1088,9 @@ impl Core {
         }
         let mut by_pid: Option<HashMap<u32, Vec<String>>> = None;
         for pid in win::network_pids() {
-            if !self.polled.insert(pid) {
+            // The service itself holds a socket while it downloads a
+            // blocklist; that must not whitelist phoswire.exe.
+            if pid == std::process::id() || !self.polled.insert(pid) {
                 continue;
             }
             let Some(path) = win::process_path(pid) else { continue };
@@ -1029,11 +1239,104 @@ impl Core {
     }
 }
 
+/// One download run at a time, whoever starts it.
+static FETCHING: Mutex<()> = Mutex::new(());
+
+/// Downloads `jobs` and puts each list in force, returning one result per
+/// job in order. The core is locked only to open and close the download
+/// permit and to install the results, never while waiting on the network,
+/// so filtering, net events and the control pipe carry on meanwhile.
+fn run_fetch(core: &Mutex<Core>, jobs: Vec<FetchJob>) -> Vec<Result<String, String>> {
+    let _one = FETCHING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut results: Vec<Option<Result<String, String>>> = (0..jobs.len()).map(|_| None).collect();
+    let mut todo = Vec::new();
+    {
+        let mut c = core.lock().unwrap();
+        let now = config::now();
+        // Checked again here: a scheduled run may have just done one of these.
+        for (i, job) in jobs.into_iter().enumerate() {
+            match c.too_soon(&job, now) {
+                Some(why) => results[i] = Some(Err(why)),
+                None => {
+                    for url in &job.urls {
+                        c.last_fetch.insert(url.clone(), now);
+                    }
+                    todo.push((i, job));
+                }
+            }
+        }
+        if !todo.is_empty() {
+            if let Err(e) = c.open_fetch_permit() {
+                let e = format!("cannot open the firewall for the download: {e}");
+                for (i, job) in todo.drain(..) {
+                    results[i] = Some(c.finish_fetch(job, Err(e.clone())));
+                }
+            }
+        }
+    }
+    let downloads: Vec<_> = todo.iter().map(|(_, job)| download(job)).collect();
+    if !todo.is_empty() {
+        let mut c = core.lock().unwrap();
+        c.close_fetch_permit();
+        for ((i, job), downloaded) in todo.into_iter().zip(downloads) {
+            results[i] = Some(c.finish_fetch(job, downloaded));
+        }
+    }
+    results.into_iter().map(|r| r.unwrap_or_else(|| Err("not attempted".into()))).collect()
+}
+
+/// Fetches every URL of a job and reads them as one list, with the notice
+/// that came with the data.
+fn download(job: &FetchJob) -> Result<(blocklist::Parsed, Option<String>), String> {
+    let mut text = String::new();
+    let mut notice = None;
+    for url in &job.urls {
+        let body = crate::fetch::get(url, blocklist::MAX_DOWNLOAD)?;
+        let body = String::from_utf8_lossy(&body);
+        match job.format {
+            blocklist::Format::Netset => text.push_str(&body),
+            blocklist::Format::SpamhausJson => {
+                let (nets, n) = blocklist::spamhaus_json(&body).map_err(|e| format!("{url}: {e}"))?;
+                text.push_str(&nets);
+                notice.get_or_insert(n);
+            }
+        }
+        text.push('\n');
+    }
+    Ok((blocklist::parse(&text), notice))
+}
+
+/// One reply for several download results.
+fn fetch_reply(results: Vec<Result<String, String>>) -> Reply {
+    let failed = results.iter().all(|r| r.is_err());
+    let message = results.into_iter().map(|r| r.unwrap_or_else(|e| format!("failed: {e}"))).collect::<Vec<_>>().join("\n");
+    if failed {
+        Reply::Error { message }
+    } else {
+        Reply::Done { message }
+    }
+}
+
 /// Answers a request from either pipe. Listing connections opens every
 /// process that has one, which is slow next to everything else, so it is
 /// done on a copy of the rules rather than while holding up net events.
+/// Downloads are likewise done without holding the lock.
 fn answer(core: &Mutex<Core>, req: Request) -> Reply {
     match req {
+        Request::BlocklistAdd { name, path: None, url } => {
+            let job = core.lock().unwrap().add_job(&name, url);
+            match job {
+                Ok(job) => fetch_reply(run_fetch(core, vec![job])),
+                Err(message) => Reply::Error { message },
+            }
+        }
+        Request::BlocklistUpdate { name, force } => {
+            let jobs = core.lock().unwrap().update_jobs(name.as_deref(), force);
+            match jobs {
+                Ok(jobs) => fetch_reply(run_fetch(core, jobs)),
+                Err(message) => Reply::Error { message },
+            }
+        }
         Request::Connections => {
             let (mode, rules) = {
                 let core = core.lock().unwrap();
@@ -1094,6 +1397,20 @@ pub fn run(stop: Receiver<()>, ready: impl FnOnce()) -> Result<(), String> {
     std::thread::spawn(move || loop {
         std::thread::sleep(SOCKET_POLL);
         c.lock().unwrap().tick();
+    });
+
+    let c = core.clone();
+    std::thread::spawn(move || {
+        // Give the network time to come up after boot before the first try.
+        std::thread::sleep(FETCH_START_DELAY);
+        loop {
+            let jobs = c.lock().unwrap().due_jobs(config::now());
+            if !jobs.is_empty() {
+                // Successes and failures are logged as they are installed.
+                run_fetch(&c, jobs);
+            }
+            std::thread::sleep(FETCH_POLL);
+        }
     });
 
     let _ = stop.recv();

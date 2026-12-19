@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 
 use phoswire::config::{self, Mode, Source};
 use phoswire::ipc::{self, Reply, Request};
-use phoswire::{service, win};
+use phoswire::{blocklist, service, win};
 
 #[derive(Parser)]
 #[command(name = "phoswire", version, about = "Zero-trust application firewall that works alongside Windows Firewall")]
@@ -90,13 +90,26 @@ enum Command {
 
 #[derive(Subcommand)]
 enum BlocklistCommand {
-    /// Import a list of addresses and CIDRs (FireHOL .netset/.ipset, Spamhaus
-    /// DROP), or replace the list of that name. Private and reserved ranges
-    /// are dropped.
+    /// Add a list, or replace the list of that name. `add spamhaus_drop` with
+    /// nothing else downloads the Spamhaus DROP list and keeps it up to date.
+    /// A file (or --url) holds addresses and CIDRs, one per line, as in
+    /// FireHOL .netset/.ipset. Private and reserved ranges are dropped.
     Add {
-        /// Letters, digits, `-` and `_`, such as firehol_level1
+        /// Letters, digits, `-` and `_`; built in: spamhaus_drop
         name: String,
-        file: String,
+        /// Import this file once
+        file: Option<String>,
+        /// Download from this https:// URL now and once a day
+        #[arg(long, conflicts_with = "file")]
+        url: Option<String>,
+    },
+    /// Download the downloaded lists now (at most once an hour each)
+    Update {
+        /// Only this list
+        name: Option<String>,
+        /// Accept a copy less than half or more than three times the size of the list in force
+        #[arg(long)]
+        force: bool,
     },
     /// Remove a list
     Remove { name: String },
@@ -149,7 +162,14 @@ fn run(command: Command) -> Result<(), String> {
         Command::Blocklist { action } => match action {
             // The service reads the file, so it needs a full path it can see:
             // not one on a drive mapped only in this session.
-            BlocklistCommand::Add { name, file } => Request::BlocklistAdd { name, path: win::resolve_path(&file)? },
+            BlocklistCommand::Add { name, file, url } => {
+                let path = file.map(|f| win::resolve_path(&f)).transpose()?;
+                if path.is_none() {
+                    println!("Downloading; this can take a few seconds...");
+                }
+                Request::BlocklistAdd { name, path, url }
+            }
+            BlocklistCommand::Update { name, force } => Request::BlocklistUpdate { name, force },
             BlocklistCommand::Remove { name } => Request::BlocklistRemove { name },
             BlocklistCommand::List => Request::Blocklists,
             BlocklistCommand::Hits { clear: true } => Request::ClearBlocklistHits,
@@ -284,10 +304,20 @@ fn print_reply(reply: Reply) -> Result<(), String> {
         }
         Reply::Blocklists { lists, filters } => {
             if lists.is_empty() {
-                println!("No blocklists. Import one with `phoswire blocklist add <name> <file>`.");
+                println!("No blocklists. `phoswire blocklist add spamhaus_drop` adds the recommended one.");
             }
             for b in &lists {
                 println!("{:<24} {:>7} entries  updated {}  from {}", b.name, b.entries, age(b.updated), b.source);
+                if b.downloaded() {
+                    let next = blocklist::next_check(&b.name, b.updated, b.checked).saturating_sub(config::now());
+                    println!("{:<24} downloaded daily; next check in {}h {}m", "", next / 3600, next % 3600 / 60);
+                }
+                if let Some(notice) = &b.notice {
+                    println!("{:<24} {notice}", "");
+                }
+                if let Some(p) = b.preset.as_deref().and_then(blocklist::preset) {
+                    println!("{:<24} {}", "", p.credit);
+                }
             }
             if !lists.is_empty() {
                 println!("{filters} filters in force (lists merged, overlaps removed)");

@@ -41,24 +41,29 @@ Type **phoswire** into an elevated terminal after installing for a list of comma
 
 Yes. The whitelist decides which programs may connect; a blocklist decides where nobody may connect, whitelisted programs included. Malware that gets past Windows Security usually works through programs that are already trusted (PowerShell, `curl`, a browser, code injected into a service), and a blocklist stops those from reaching known command-and-control servers.
 
-Download a list, then import it from an elevated terminal:
+From an elevated terminal:
 
 ```
-phoswire blocklist add firehol_level1 C:\Downloads\firehol_level1.netset
+phoswire blocklist add spamhaus_drop
 phoswire blocklist list
 phoswire blocklist hits
 ```
 
-- **Lists are not updated automatically.** Running `blocklist add` again with the same name replaces the list. Lists in the FireHOL `.netset`/`.ipset` format work, as do Spamhaus DROP and other plain lists of addresses and CIDRs. Good choices for blocking outbound traffic are [FireHOL level 1](https://iplists.firehol.org/?ipset=firehol_level1), [Spamhaus DROP](https://iplists.firehol.org/?ipset=spamhaus_drop) and [abuse.ch Feodo Tracker](https://iplists.firehol.org/?ipset=feodo). Lists of scanners and brute-force attackers mostly cover inbound attacks, which NAT already keeps out, and they block more harmless sites.
+- **`spamhaus_drop` is built in and kept up to date.** It is the [Spamhaus DROP list](https://www.spamhaus.org/blocklists/do-not-route-or-peer/) (IPv4 and IPv6): address ranges hijacked or run by criminals, which no legitimate traffic should go to. The service downloads it once a day, and `phoswire blocklist update` downloads it on demand. Spamhaus asks for at least an hour between downloads, so updates within an hour of the last one are refused.
+- **Other lists.** `phoswire blocklist add <name> --url https://...` downloads a list of addresses and CIDRs (one per line, as in FireHOL's `.netset`/`.ipset` files) and keeps it up to date the same way. `phoswire blocklist add <name> <file>` imports a file once. Running `add` again with the same name replaces the list. Lists of scanners and brute-force attackers mostly cover inbound attacks, which NAT already keeps out, and they block more harmless sites.
+- **Downloads are checked before they replace anything.** Only `https://` is used and redirects are not followed. A download that fails, is incomplete, or is less than half or more than three times the size of the list in force is not used, and the list in force stays. `phoswire status` says so. `phoswire blocklist update --force <name>` accepts a copy that changed size that much.
+- **The firewall opens only for the download.** While a download runs, Phoswire allows itself (`phoswire.exe`, running as the service account) to make HTTPS connections, and removes that permission straight afterwards. It never connects anywhere unless you have added a list to download. Downloads go direct: through a proxy on a port other than 443, they are blocked.
 - **Private and reserved ranges are dropped on import.** Many lists, FireHOL level 1 among them, include `10.0.0.0/8`, `192.168.0.0/16` and the like, and blocking those would cut you off from your own network. Entries broader than `/8` (IPv6: `/16`) are refused too.
 - **Hits are logged.** A blocked attempt is stronger evidence of infection than anything else Phoswire sees. `phoswire blocklist hits` shows which program tried to reach which address, and the first attempt by each program at each address is written to `phoswire.log`.
 - **It cannot catch everything.** A lot of malware talks to its operators through Cloudflare, AWS, Azure, GitHub, Discord or Telegram, which cannot be blocked by address. Lists also go stale, and a shared hosting address can block an innocent site along with a bad one.
 - **Blocklists apply in learning mode.** A program cannot be learned from a connection to a listed address. `phoswire mode disabled` removes the blocklist filters too.
 - **Up to 50,000 entries in total, after merging.** Each entry becomes a filter in the Windows Filtering Platform.
 
+The Spamhaus DROP list is provided free of charge by [The Spamhaus Project](https://www.spamhaus.org/) under [its terms of use](https://www.spamhaus.org/drop/terms/). Phoswire is not affiliated with Spamhaus. Each copy downloaded keeps its copyright and date, and `phoswire blocklist list` shows them.
+
 ## Is there an updater function?
 
-No updater is planned.
+No updater for Phoswire itself is planned. Blocklists you add for download are kept up to date (see above).
 
 ## What it does and does not protect against
 
