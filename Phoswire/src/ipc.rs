@@ -5,6 +5,7 @@
 //! administrator rights: any signed-in user may open it, and it answers only
 //! requests that change nothing (`Request::read_only`).
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::mem::zeroed;
 use std::os::windows::fs::OpenOptionsExt;
@@ -181,7 +182,14 @@ pub enum Reply {
     Rules { rules: Vec<Rule> },
     Blocked { entries: Vec<Blocked> },
     Connections { mode: Mode, apps: Vec<AppConnections> },
-    Blocklists { lists: Vec<BlocklistInfo>, filters: usize },
+    Blocklists {
+        lists: Vec<BlocklistInfo>,
+        filters: usize,
+        /// Why the last download of a list failed, by list name; the copy
+        /// in force stays. Older services leave it out.
+        #[serde(default)]
+        errors: BTreeMap<String, String>,
+    },
     BlocklistHits { hits: Vec<BlocklistHit> },
     Error { message: String },
 }

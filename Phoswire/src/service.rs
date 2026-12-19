@@ -583,9 +583,11 @@ impl Core {
                 Err("downloads are not handled here".into())
             }
             Request::BlocklistRemove { name } => self.remove_blocklist(&name),
-            Request::Blocklists => {
-                Ok(Reply::Blocklists { lists: self.cfg.blocklists.clone(), filters: self.engine.blocklist_count() })
-            }
+            Request::Blocklists => Ok(Reply::Blocklists {
+                lists: self.cfg.blocklists.clone(),
+                filters: self.engine.blocklist_count(),
+                errors: self.fetch_errors.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            }),
             Request::BlocklistHits => {
                 let mut hits: Vec<BlocklistHit> = self.blocklist_hits.values().cloned().collect();
                 hits.sort_by_key(|h| std::cmp::Reverse(h.last));

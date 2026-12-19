@@ -5,14 +5,18 @@
 //! It runs without administrator rights in the user's session and can only
 //! look: it talks to the service over the read-only viewer pipe, which
 //! refuses anything that would change the firewall. Changing the whitelist
-//! happens in a separate window (`manage`) that runs with administrator
-//! rights, started from the tray menu through UAC. Starting and stopping the
+//! (`manage`) and the IP blocklists (`blocklists`) happens in separate
+//! windows that run with administrator rights, started from the tray menu
+//! through UAC. Starting and stopping the
 //! service and switching learning mode on and off (`control`) likewise run in
 //! a short-lived elevated copy of this program.
 //!
 //!   phoswire-tray            open the window (or bring it up if running)
 //!   phoswire-tray --hidden   start with just the tray icon (for sign-in)
 //!   phoswire-tray --manage   open the whitelist window (asks for
+//!                            administrator rights)
+//!   phoswire-tray --blocklists
+//!                            open the blocklists window (asks for
 //!                            administrator rights)
 //!   phoswire-tray --control start|stop|learning-on|learning-off
 //!                            do that one thing (asks for administrator
@@ -22,7 +26,9 @@
 
 #![windows_subsystem = "windows"]
 
+mod admin;
 mod alerts;
+mod blocklists;
 mod control;
 mod icon;
 mod manage;
@@ -88,6 +94,7 @@ const IDM_START: usize = 4;
 const IDM_STOP: usize = 5;
 const IDM_LEARNING: usize = 6;
 const IDM_HITS: usize = 7;
+const IDM_BLOCKLISTS: usize = 8;
 
 /// How often the list is refreshed while the window is open, and the tray
 /// tooltip while it is not.
@@ -156,6 +163,10 @@ fn main() {
     if args.iter().any(|a| a == manage::ARG) {
         // A process of its own, with administrator rights; not the tray.
         manage::run(&args);
+        return;
+    }
+    if args.iter().any(|a| a == blocklists::ARG) {
+        blocklists::run(&args);
         return;
     }
     if args.iter().any(|a| a == control::ARG) {
@@ -624,6 +635,7 @@ fn tray_menu(hwnd: HWND) {
         let menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, IDM_OPEN, w!("Show &connections"));
         AppendMenuW(menu, MF_STRING, IDM_MANAGE, w!("&Manage whitelist\u{2026}"));
+        AppendMenuW(menu, MF_STRING, IDM_BLOCKLISTS, w!("Manage &blocklists\u{2026}"));
         AppendMenuW(menu, MF_STRING, IDM_HITS, w!("Blocklist &hits\u{2026}"));
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING | enabled(running == Some(false)), IDM_START, w!("&Start Phoswire"));
@@ -685,6 +697,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     with_app(|a| a.show());
                 }
                 IDM_MANAGE => manage::open(hwnd),
+                IDM_BLOCKLISTS => blocklists::open(hwnd),
                 IDM_HITS => {
                     with_app(|a| a.show_hits());
                 }
