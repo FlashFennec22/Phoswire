@@ -22,6 +22,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod alerts;
 mod control;
 mod icon;
 mod manage;
@@ -36,11 +37,11 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::Thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use phoswire::config::{Config, Mode, Source};
+use phoswire::config::{self, Config, Mode, Source};
 use phoswire::conns::{self, AppConnections};
-use phoswire::ipc::{self, Reply, Request};
+use phoswire::ipc::{self, BlocklistHit, Reply, Request};
 use phoswire::service;
 use phoswire::win::{self, wide};
 use windows_sys::core::w;
@@ -67,6 +68,8 @@ const WM_SHOW: u32 = WM_APP + 4;
 const WM_RETHEME: u32 = WM_APP + 5;
 /// An elevated `control` action has finished: look at the service again.
 const WM_CONTROL_DONE: u32 = WM_APP + 6;
+/// The worker has a new list of blocklist hits.
+const WM_HITS: u32 = WM_APP + 7;
 
 const ID_LIST: usize = 100;
 const ID_STATUS: usize = 101;
@@ -84,11 +87,15 @@ const IDM_MANAGE: usize = 3;
 const IDM_START: usize = 4;
 const IDM_STOP: usize = 5;
 const IDM_LEARNING: usize = 6;
+const IDM_HITS: usize = 7;
 
 /// How often the list is refreshed while the window is open, and the tray
 /// tooltip while it is not.
 const REFRESH_SHOWN: Duration = Duration::from_secs(2);
 const REFRESH_HIDDEN: Duration = Duration::from_secs(15);
+/// How often blocklist hits are asked for, window open or not: a hit is
+/// worth hearing about within seconds.
+const HITS_POLL: Duration = Duration::from_secs(5);
 
 /// Sent by Explorer when the taskbar is recreated (Explorer restarted):
 /// every tray icon must then be added again.
@@ -105,6 +112,10 @@ enum Snapshot {
 struct Shared {
     visible: AtomicBool,
     latest: Mutex<Option<Snapshot>>,
+    /// The newest list of blocklist hits, until the window takes it.
+    hits: Mutex<Option<Vec<BlocklistHit>>>,
+    /// Look at the connections on the next wake-up, whenever the last look was.
+    refresh: AtomicBool,
     worker: OnceLock<Thread>,
 }
 
@@ -122,6 +133,9 @@ struct App {
     names: Resolver,
     snapshot: Option<Snapshot>,
     icon: HICON,
+    alerts: alerts::Tracker,
+    /// The last list of blocklist hits, for the details box.
+    hits: Vec<BlocklistHit>,
 }
 
 thread_local! {
@@ -237,6 +251,8 @@ fn main() {
         let shared = Arc::new(Shared {
             visible: AtomicBool::new(!hidden),
             latest: Mutex::new(None),
+            hits: Mutex::new(None),
+            refresh: AtomicBool::new(false),
             worker: OnceLock::new(),
         });
         let app = App {
@@ -253,6 +269,8 @@ fn main() {
             names: Resolver::start(hwnd as usize, WM_NAMES),
             snapshot: None,
             icon: small_icon,
+            alerts: alerts::Tracker::default(),
+            hits: Vec::new(),
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
         with_app(|a| {
@@ -263,15 +281,27 @@ fn main() {
         });
 
         // Ask the service on a thread of its own so a slow answer never
-        // freezes the window.
+        // freezes the window. One thread for both questions: the viewer pipe
+        // serves one client at a time, and two threads would queue on it.
         let s = shared.clone();
         let hwnd_value = hwnd as usize;
-        let worker = std::thread::spawn(move || loop {
-            let snapshot = fetch(preview);
-            *s.latest.lock().unwrap() = Some(snapshot);
-            PostMessageW(hwnd_value as HWND, WM_SNAPSHOT, 0, 0);
-            let wait = if s.visible.load(Ordering::Relaxed) { REFRESH_SHOWN } else { REFRESH_HIDDEN };
-            std::thread::park_timeout(wait);
+        let worker = std::thread::spawn(move || {
+            let mut looked: Option<Instant> = None;
+            loop {
+                let wait = if s.visible.load(Ordering::Relaxed) { REFRESH_SHOWN } else { REFRESH_HIDDEN };
+                let due = looked.is_none_or(|t| t.elapsed() >= wait);
+                if s.refresh.swap(false, Ordering::Relaxed) || due {
+                    let snapshot = fetch(preview);
+                    *s.latest.lock().unwrap() = Some(snapshot);
+                    PostMessageW(hwnd_value as HWND, WM_SNAPSHOT, 0, 0);
+                    looked = Some(Instant::now());
+                }
+                if let Some(hits) = fetch_hits(preview) {
+                    *s.hits.lock().unwrap() = Some(hits);
+                    PostMessageW(hwnd_value as HWND, WM_HITS, 0, 0);
+                }
+                std::thread::park_timeout(wait.min(HITS_POLL));
+            }
         });
         let _ = shared.worker.set(worker.thread().clone());
 
@@ -301,6 +331,18 @@ fn fetch(preview: bool) -> Snapshot {
         Ok(_) => Snapshot::Err("unexpected answer from the service".into()),
         Err(_) if service::running() == Some(false) => Snapshot::Stopped,
         Err(e) => Snapshot::Err(e),
+    }
+}
+
+/// The connections blocklists have stopped, or `None` when the service
+/// cannot be asked (stopped, or too old to know about blocklists).
+fn fetch_hits(preview: bool) -> Option<Vec<BlocklistHit>> {
+    if preview {
+        return None;
+    }
+    match ipc::view_request(&Request::BlocklistHits) {
+        Ok(Reply::BlocklistHits { hits }) => Some(hits),
+        _ => None,
     }
 }
 
@@ -390,9 +432,7 @@ impl App {
         }
         self.shared.visible.store(true, Ordering::Relaxed);
         // Refresh now rather than up to `REFRESH_HIDDEN` from now.
-        if let Some(worker) = self.shared.worker.get() {
-            worker.unpark();
-        }
+        self.refresh_now();
     }
 
     fn hide(&mut self) {
@@ -496,9 +536,40 @@ impl App {
     /// Looks at the service again now, after it was started, stopped or
     /// switched from the menu.
     fn refresh_now(&self) {
+        self.shared.refresh.store(true, Ordering::Relaxed);
         if let Some(worker) = self.shared.worker.get() {
             worker.unpark();
         }
+    }
+
+    /// Takes the newest blocklist hits from the worker thread and says so
+    /// if any are new.
+    fn take_hits(&mut self) {
+        let Some(hits) = self.shared.hits.lock().unwrap().take() else { return };
+        if let Some(alert) = self.alerts.update(&hits) {
+            let (title, body) = alerts::text(&alert);
+            self.notify(&title, &body);
+        }
+        self.hits = hits;
+    }
+
+    /// A notification from the tray icon. Windows shows it as a toast,
+    /// unless Focus Assist or Do Not Disturb holds it back.
+    fn notify(&self, title: &str, body: &str) {
+        let mut data = self.tray_data();
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_WARNING;
+        copy_text(&mut data.szInfoTitle, title);
+        copy_text(&mut data.szInfo, body);
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+    }
+
+    /// The details box: which programs tried which listed addresses.
+    fn show_hits(&self) {
+        let text = wide(&alerts::report(&self.hits, config::now()));
+        let title = wide("Phoswire \u{2014} blocklist hits");
+        let icon = if self.hits.is_empty() { MB_ICONINFORMATION } else { MB_ICONWARNING };
+        unsafe { MessageBoxW(self.hwnd, text.as_ptr(), title.as_ptr(), MB_OK | icon) };
     }
 
     fn on_dpi_changed(&mut self, dpi: u32, suggested: &RECT) {
@@ -521,7 +592,21 @@ impl App {
 }
 
 fn copy_tip(dst: &mut [u16; 128], text: &str) {
-    let w: Vec<u16> = text.encode_utf16().take(dst.len() - 1).collect();
+    copy_text(dst, text);
+}
+
+/// Copies `text` into a fixed-size, NUL-terminated buffer, cutting it with
+/// an ellipsis if it does not fit.
+fn copy_text(dst: &mut [u16], text: &str) {
+    let mut w: Vec<u16> = text.encode_utf16().collect();
+    if w.len() >= dst.len() {
+        w.truncate(dst.len() - 2);
+        // Never leave half a surrogate pair before the ellipsis.
+        if w.last().is_some_and(|&c| (0xd800..0xdc00).contains(&c)) {
+            w.pop();
+        }
+        w.push(0x2026);
+    }
     dst[..w.len()].copy_from_slice(&w);
     dst[w.len()] = 0;
 }
@@ -539,6 +624,7 @@ fn tray_menu(hwnd: HWND) {
         let menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, IDM_OPEN, w!("Show &connections"));
         AppendMenuW(menu, MF_STRING, IDM_MANAGE, w!("&Manage whitelist\u{2026}"));
+        AppendMenuW(menu, MF_STRING, IDM_HITS, w!("Blocklist &hits\u{2026}"));
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING | enabled(running == Some(false)), IDM_START, w!("&Start Phoswire"));
         AppendMenuW(menu, MF_STRING | enabled(running == Some(true)), IDM_STOP, w!("S&top Phoswire"));
@@ -570,6 +656,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     with_app(|a| a.show());
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(hwnd),
+                NIN_BALLOONUSERCLICK => {
+                    with_app(|a| a.show_hits());
+                }
                 _ => {}
             }
             0
@@ -586,12 +675,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with_app(|a| a.render());
             0
         }
+        WM_HITS => {
+            with_app(|a| a.take_hits());
+            0
+        }
         WM_COMMAND => {
             match loword(wp) {
                 IDM_OPEN => {
                     with_app(|a| a.show());
                 }
                 IDM_MANAGE => manage::open(hwnd),
+                IDM_HITS => {
+                    with_app(|a| a.show_hits());
+                }
                 IDM_START => control::launch(hwnd, control::Action::Start, WM_CONTROL_DONE),
                 IDM_STOP => control::launch(hwnd, control::Action::Stop, WM_CONTROL_DONE),
                 IDM_LEARNING => {

@@ -147,7 +147,7 @@ pub struct Counters {
 }
 
 /// A program's attempts to reach one listed address.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlocklistHit {
     /// The program, or `?` when WFP did not say.
     pub path: String,
