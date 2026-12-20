@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-use phoswire::config::{self, Mode, Source};
+use phoswire::config::{self, Mode, Scope, Source};
 use phoswire::ipc::{self, Reply, Request};
 use phoswire::{blocklist, service, win};
 
@@ -58,6 +58,12 @@ enum Command {
         /// allow only this version instead of every version
         #[arg(long)]
         exact: bool,
+        /// Allow only addresses on the local network (the default for `System`)
+        #[arg(long)]
+        local: bool,
+        /// Allow any address, lifting the local-network limit (`System`'s default)
+        #[arg(long, conflicts_with = "local")]
+        anywhere: bool,
     },
     /// Remove a rule by path or by its number from `list` (for a file whose
     /// name is a number, write it as a path: `.\3`)
@@ -148,8 +154,21 @@ fn run(command: Command) -> Result<(), String> {
         }
         Command::Status => Request::Status,
         Command::Mode { mode, hours } => Request::SetMode { mode, hours },
-        Command::Allow { path, service, inbound, outbound_only, exact } => {
-            Request::Allow { path: win::resolve_path(&path)?, service, inbound, outbound_only, exact }
+        Command::Allow { path, service, inbound, outbound_only, exact, local, anywhere } => {
+            let path = win::resolve_path(&path)?;
+            if config::abused_tool(&path) {
+                println!(
+                    "note: {} comes with Windows and is one of the tools attackers use most to download and run \
+                     code. Whitelisting it lets anything that runs it connect too.",
+                    path.rsplit('\\').next().unwrap_or(&path)
+                );
+            }
+            let scope = match (local, anywhere) {
+                (true, _) => Some(Scope::Local),
+                (_, true) => Some(Scope::Any),
+                _ => None,
+            };
+            Request::Allow { path, service, inbound, outbound_only, exact, scope }
         }
         Command::Remove { target, service } => match target.parse::<usize>() {
             Ok(index) if service.is_none() => Request::RemoveIndex { index },
@@ -249,6 +268,13 @@ fn print_reply(reply: Reply) -> Result<(), String> {
                     println!("    {u}");
                 }
             }
+            if !s.held.is_empty() {
+                println!("  seen while learning but not whitelisted (built-in tools attackers often use;");
+                println!("  blocked once learning ends; `phoswire allow <path>` if you use them yourself):");
+                for h in &s.held {
+                    println!("    {h}");
+                }
+            }
         }
         Reply::Rules { rules } => {
             if rules.is_empty() {
@@ -272,7 +298,24 @@ fn print_reply(reply: Reply) -> Result<(), String> {
                     tags.push("unprotected path".into());
                     unprotected = true;
                 }
+                if r.local_only() {
+                    tags.push("local network only".into());
+                }
+                if config::abused_tool(&r.path) {
+                    tags.push("often abused".into());
+                }
                 println!("{:>3}  {}  ({}, {})", i + 1, r.subject(), tags.join(", "), age(r.added));
+            }
+            if rules.iter().any(|r| r.local_only()) {
+                println!();
+                println!("\"local network only\" rules reach private, link-local and multicast addresses and the networks");
+                println!("this machine is on, nothing else. `System` gets this by default: it is file sharing, and any");
+                println!("program can make it connect anywhere. `phoswire allow <path> --anywhere` lifts the limit.");
+            }
+            if rules.iter().any(|r| config::abused_tool(&r.path)) {
+                println!();
+                println!("\"often abused\" marks a tool that comes with Windows and that attackers use to download and run");
+                println!("code; learning mode never whitelists these. Keep such a rule only if you use the tool yourself.");
             }
             if unprotected {
                 println!();
@@ -292,14 +335,21 @@ fn print_reply(reply: Reply) -> Result<(), String> {
             }
             for b in &entries {
                 println!(
-                    "{}  {} {} {}  x{}  {}",
+                    "{}  {} {} {}  x{}  {}{}",
                     b.path,
                     if b.inbound { "<-" } else { "->" },
                     protocol_name(b.protocol),
                     b.remote,
                     b.count,
-                    age(b.last)
+                    age(b.last),
+                    if b.local_only { "  (outside the local network)" } else { "" }
                 );
+            }
+            if entries.iter().any(|b| b.local_only) {
+                println!();
+                println!("\"outside the local network\": the program is whitelisted for the local network only. For");
+                println!("`System` this usually means something opened a \\\\host\\share path on the internet, which");
+                println!("would hand over your password hash. `phoswire allow <path> --anywhere` lifts the limit.");
             }
         }
         Reply::Blocklists { lists, filters, errors } => {
@@ -382,5 +432,17 @@ mod tests {
         assert!(matches!(parse(&[]).map(|c| c.command), Ok(Command::Install { learning: false, hours: None })));
         assert!(parse(&["--hours", "24"]).is_err());
         assert!(parse(&["--learning", "--hours", "0"]).is_err());
+    }
+
+    #[test]
+    fn allow_takes_one_scope_at_most() {
+        let parse = |args: &[&str]| Cli::try_parse_from([&["phoswire", "allow", "System"], args].concat());
+        assert!(matches!(
+            parse(&["--anywhere"]).map(|c| c.command),
+            Ok(Command::Allow { local: false, anywhere: true, .. })
+        ));
+        assert!(matches!(parse(&["--local"]).map(|c| c.command), Ok(Command::Allow { local: true, anywhere: false, .. })));
+        assert!(matches!(parse(&[]).map(|c| c.command), Ok(Command::Allow { local: false, anywhere: false, .. })));
+        assert!(parse(&["--local", "--anywhere"]).is_err());
     }
 }

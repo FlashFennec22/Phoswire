@@ -114,6 +114,9 @@ pub struct Core {
     engine: Engine,
     warnings: Vec<String>,
     unresolved: Vec<String>,
+    /// Built-in tools attackers often use that learning saw connecting and
+    /// left out of the whitelist (see `config::abused_tool`).
+    held: Vec<String>,
     blocked: HashMap<String, Blocked>,
     /// (protocol, v6, local port) -> services of the owning process.
     port_cache: HashMap<(u8, bool, u16), (Instant, Vec<String>)>,
@@ -245,6 +248,7 @@ impl Core {
             engine,
             warnings: Vec::new(),
             unresolved: Vec::new(),
+            held: Vec::new(),
             blocked: HashMap::new(),
             port_cache: HashMap::new(),
             polled: HashSet::new(),
@@ -473,6 +477,24 @@ impl Core {
                         ));
                     }
                 }
+                // Learned before learning knew to leave them out.
+                let mut abused: Vec<&str> = self
+                    .cfg
+                    .rules
+                    .iter()
+                    .filter(|r| r.source == Source::Learned && config::abused_tool(&r.path))
+                    .map(|r| r.path.rsplit('\\').next().unwrap_or(&r.path))
+                    .collect();
+                abused.sort_unstable_by_key(|n| n.to_lowercase());
+                abused.dedup_by_key(|n| n.to_lowercase());
+                if !abused.is_empty() {
+                    warnings.push(format!(
+                        "learned rules trust {}: built-in tools attackers often use to download and run code. \
+                         Learning no longer whitelists these; unless you use them yourself, remove them \
+                         (`phoswire list` marks them \"often abused\")",
+                        abused.join(", ")
+                    ));
+                }
                 Ok(Reply::Status(Status {
                     version: env!("CARGO_PKG_VERSION").into(),
                     mode: self.cfg.mode,
@@ -484,6 +506,7 @@ impl Core {
                     blocklist_filters: self.engine.blocklist_count(),
                     warnings,
                     unresolved: self.unresolved.clone(),
+                    held: self.held.clone(),
                     counters: self.counters.clone(),
                 }))
             }
@@ -504,6 +527,7 @@ impl Core {
                 self.expire_retry = None;
                 if mode == Mode::Learning {
                     self.unresolved.clear();
+                    self.held.clear();
                     self.polled.clear();
                 }
                 log(&format!("mode set to {mode}"));
@@ -512,7 +536,7 @@ impl Core {
                     None => format!("mode: {mode}"),
                 })
             }
-            Request::Allow { path, service, inbound, outbound_only, exact } => {
+            Request::Allow { path, service, inbound, outbound_only, exact, scope } => {
                 // Whatever the client sent, the whitelist only holds plain paths.
                 let path = config::strip_verbatim(&path);
                 // Validate up front so a typo is an error, not a silent no-op.
@@ -539,14 +563,34 @@ impl Core {
                         new.rules[i].inbound = false;
                     }
                 }
+                let old_scope = self.cfg.find(&target, service.as_deref()).map(|i| self.cfg.rules[i].scope());
+                if let (Some(scope), Some(i)) = (scope, new.find(&target, service.as_deref())) {
+                    new.rules[i].scope = Some(scope);
+                }
+                let local_only = new.find(&target, service.as_deref()).is_some_and(|i| new.rules[i].local_only());
                 self.commit(new)?;
                 self.blocked.retain(|_, b| !config::path_matches(&target, &b.path));
-                log(&format!("allowed {target} (service {service:?}, inbound {inbound})"));
-                let what = match config::is_pattern(&target) {
-                    true => format!("{target}\n(any version of it; `allow --exact` allows only the one given)"),
-                    false => target,
-                };
-                done(if added { format!("allowed: {what}") } else { format!("already allowed: {what}") })
+                self.held.retain(|h| !config::path_matches(&target, h));
+                log(&format!(
+                    "allowed {target} (service {service:?}, inbound {inbound}{})",
+                    if local_only { ", local network only" } else { "" }
+                ));
+                let rescoped = old_scope.is_some_and(|s| (s == config::Scope::Local) != local_only);
+                let mut what = target.clone();
+                if config::is_pattern(&target) {
+                    what.push_str("\n(any version of it; `allow --exact` allows only the one given)");
+                }
+                if local_only {
+                    what.push_str(&format!(
+                        "\n(local network only; `phoswire allow {target} --anywhere` lets it reach the internet)"
+                    ));
+                }
+                done(match (added, rescoped) {
+                    (true, _) => format!("allowed: {what}"),
+                    (false, true) if local_only => format!("now limited to the local network: {what}"),
+                    (false, true) => format!("now allowed to reach anywhere: {what}"),
+                    (false, false) => format!("already allowed: {what}"),
+                })
             }
             Request::Remove { path, service } => {
                 let path = config::strip_verbatim(&path);
@@ -952,6 +996,23 @@ impl Core {
         self.counters.learned_from_events += self.learn(path, services, "net event");
     }
 
+    /// Leaves a built-in tool attackers often use out of the whitelist, and
+    /// says so once per learning session: in `status`, and in the log, which
+    /// outlives a restart. Outbound stays open while learning, so the tool
+    /// still connects; it is blocked once learning ends, unless allowed.
+    fn hold(&mut self, path: String, how: &str) {
+        // Full is practically impossible (each tool in at most a few
+        // folders), but must not turn into a log line per connection.
+        if self.held.len() >= MAX_UNRESOLVED || self.held.iter().any(|h| config::eq_ignore_case(h, &path)) {
+            return;
+        }
+        log(&format!(
+            "held back {path} ({how}): a built-in tool attackers often use, so learning does not whitelist it; \
+             `phoswire allow` it if you use it yourself"
+        ));
+        self.held.push(path);
+    }
+
     fn note_unresolved(&mut self, note: String) {
         if self.unresolved.len() < MAX_UNRESOLVED && !self.unresolved.contains(&note) {
             self.unresolved.push(note);
@@ -1119,6 +1180,12 @@ impl Core {
     /// Whitelists `path` (or, for a shared service host, each of `services`)
     /// and returns how many rules were added.
     fn learn(&mut self, path: String, services: Vec<String>, how: &str) -> u64 {
+        // Checked first, and cheaply: these connect over and over while
+        // learning, and none of them is to be whitelisted.
+        if config::abused_tool(&path) {
+            self.hold(path, how);
+            return 0;
+        }
         // A rule that cannot be turned into a filter (a mapped drive only the
         // user's session can see, say) would sit in the whitelist doing
         // nothing but raising a warning on every reload.
@@ -1209,13 +1276,20 @@ impl Core {
 
     fn record_block(&mut self, ev: &NetEvent, path: String, inbound: bool) {
         let services = if win::is_svchost(&path) { self.services_for(ev) } else { Vec::new() };
+        let rules: Vec<&config::Rule> = match services.is_empty() {
+            true => self.cfg.covering(&path, None).collect(),
+            false => services.iter().flat_map(|s| self.cfg.covering(&path, Some(s.as_str()))).collect(),
+        };
+        // Whitelisted, but only for the local network, and this address is
+        // outside it: the rule doing its job. Rules without inbound access
+        // never let an inbound connection through, whatever the address.
+        let for_this: Vec<_> = rules.iter().filter(|r| !inbound || r.inbound).collect();
+        let local_only = !for_this.is_empty()
+            && for_this.iter().all(|r| r.local_only())
+            && ev.remote.is_some_and(|addr| !wfp::is_local(addr));
         // A whitelisted program blocked anyway: its file was most likely
         // replaced by a new version, or missing when the filters were made.
-        let whitelisted = match services.is_empty() {
-            true => self.cfg.covers(&path, None),
-            false => services.iter().any(|s| self.cfg.covers(&path, Some(s))),
-        };
-        if whitelisted && !inbound {
+        if !rules.is_empty() && !inbound && !local_only {
             self.refresh_due = true;
         }
         let mut subject = path;
@@ -1233,6 +1307,7 @@ impl Core {
             entry.last = now;
             entry.remote = remote;
             entry.protocol = ev.protocol;
+            entry.local_only = local_only;
             return;
         }
         if self.blocked.len() >= MAX_BLOCKED {
@@ -1242,7 +1317,7 @@ impl Core {
         }
         self.blocked.insert(
             key,
-            Blocked { path: subject, inbound, protocol: ev.protocol, remote, count: 1, last: now },
+            Blocked { path: subject, inbound, protocol: ev.protocol, remote, count: 1, last: now, local_only },
         );
     }
 }

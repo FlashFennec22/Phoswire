@@ -765,6 +765,39 @@ pub fn services_by_pid() -> HashMap<u32, Vec<String>> {
     out
 }
 
+/// The networks this machine's own addresses are on, as `(address, prefix
+/// length)` with host bits left in: one per unicast address, IPv4 and IPv6,
+/// loopback left out. These are what Windows reaches directly, without a
+/// router, and they change whenever the machine joins another network.
+pub fn onlink_prefixes() -> Vec<(IpAddr, u8)> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetUnicastIpAddressTable, MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
+    };
+    const AF_UNSPEC: u16 = 0;
+    let mut out = Vec::new();
+    unsafe {
+        let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = null_mut();
+        if GetUnicastIpAddressTable(AF_UNSPEC, &mut table) != NO_ERROR || table.is_null() {
+            return out;
+        }
+        let rows: &[MIB_UNICASTIPADDRESS_ROW] =
+            std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        for row in rows {
+            let addr = match u32::from(row.Address.si_family) {
+                // `S_addr` is in network byte order.
+                AF_INET => IpAddr::V4(Ipv4Addr::from(row.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes())),
+                AF_INET6 => IpAddr::V6(Ipv6Addr::from(row.Address.Ipv6.sin6_addr.u.Byte)),
+                _ => continue,
+            };
+            if !addr.is_loopback() {
+                out.push((addr, row.OnLinkPrefixLength));
+            }
+        }
+        FreeMibTable(table.cast());
+    }
+    out
+}
+
 /// True when this process runs with administrator rights: elevated through
 /// UAC, or as an administrator with UAC switched off. Only such a process can
 /// open the control pipe.

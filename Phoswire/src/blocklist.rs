@@ -97,7 +97,8 @@ impl Net {
         shorter.contains(longer.addr)
     }
 
-    fn covers(&self, other: &Net) -> bool {
+    /// True when every address in `other` is in this network.
+    pub fn covers(&self, other: &Net) -> bool {
         self.prefix <= other.prefix && self.contains(other.addr)
     }
 }

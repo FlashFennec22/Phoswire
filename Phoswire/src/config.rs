@@ -36,6 +36,16 @@ pub enum Source {
     Learned,
 }
 
+/// Which addresses a rule lets its program reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    /// Only the local network (see [`crate::wfp::local_nets`]).
+    Local,
+    /// Any address.
+    Any,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rule {
     /// Full path of the executable, or `System` for the kernel.
@@ -52,6 +62,78 @@ pub struct Rule {
     /// Never turn this rule into a version pattern (`allow --exact`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exact: bool,
+    /// Set by `allow --local` or `allow --anywhere`. Unset, the program's
+    /// default applies (see [`default_scope`]), so rules saved before scopes
+    /// existed get it too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<Scope>,
+}
+
+/// Where a rule's program may connect unless the rule says otherwise: the
+/// kernel only to the local network, everything else anywhere.
+///
+/// The kernel's own traffic is file sharing and name broadcasts (SMB,
+/// NetBIOS), which has no business on the internet. Any program, without
+/// administrator rights, can make the kernel connect somewhere by opening a
+/// `\\host\share` path, and Windows then offers the user's password hash to
+/// whoever answers. Limiting `System` to the local network closes that.
+pub fn default_scope(path: &str) -> Scope {
+    if path.eq_ignore_ascii_case(SYSTEM_APP) {
+        Scope::Local
+    } else {
+        Scope::Any
+    }
+}
+
+/// Programs that come with Windows (PowerShell 7 from Microsoft) and that
+/// attackers use to download and run code, or to send data out, because
+/// they are on every machine and trusted by default. File names, lower case.
+///
+/// Learning mode never whitelists these on its own: a program that uses
+/// one in the background would otherwise leave it trusted for good, and
+/// with it whatever else runs it.
+const ABUSED_TOOLS: &[&str] = &[
+    "bitsadmin.exe",
+    "certutil.exe",
+    "cmstp.exe",
+    "cscript.exe",
+    "curl.exe",
+    "finger.exe",
+    "ftp.exe",
+    "hh.exe",
+    "installutil.exe",
+    "msbuild.exe",
+    "msdt.exe",
+    "mshta.exe",
+    "msiexec.exe",
+    "powershell.exe",
+    "powershell_ise.exe",
+    "pwsh.exe",
+    "regasm.exe",
+    "regsvcs.exe",
+    "regsvr32.exe",
+    "rundll32.exe",
+    "scp.exe",
+    "sftp.exe",
+    "ssh.exe",
+    "tftp.exe",
+    "wmic.exe",
+    "wscript.exe",
+];
+
+/// True for one of the [`ABUSED_TOOLS`] in the Windows folder, or for
+/// PowerShell 7 wherever it is installed. Copies of other tools elsewhere
+/// (Git's `ssh.exe` and `curl.exe`, say) are ordinary programs.
+pub fn abused_tool(path: &str) -> bool {
+    let name = path.rsplit('\\').next().unwrap_or(path).to_lowercase();
+    if !ABUSED_TOOLS.contains(&name.as_str()) {
+        return false;
+    }
+    if name == "pwsh.exe" {
+        return true;
+    }
+    let windows = format!("{}\\", crate::win::windows_dir()).to_lowercase();
+    path.to_lowercase().starts_with(&windows)
 }
 
 /// Compares names the way Windows does: ignoring case for every letter, not
@@ -247,6 +329,21 @@ impl Rule {
             None => self.path.clone(),
         }
     }
+
+    /// The scope in force: the rule's own, or the program's default.
+    pub fn scope(&self) -> Scope {
+        self.scope.unwrap_or_else(|| default_scope(&self.path))
+    }
+
+    pub fn local_only(&self) -> bool {
+        self.scope() == Scope::Local
+    }
+
+    /// True when this rule lets `path` (with `service`, for a shared host)
+    /// connect at all: the same test as [`Config::covers`].
+    pub fn covers(&self, path: &str, service: Option<&str>) -> bool {
+        path_matches(&self.path, path) && (self.service.is_none() || self.same_subject(&self.path, service))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -405,9 +502,12 @@ impl Config {
     /// True when `path` is already covered: exactly, by a version pattern,
     /// or by a rule for the whole executable.
     pub fn covers(&self, path: &str, service: Option<&str>) -> bool {
-        self.rules.iter().any(|r| {
-            path_matches(&r.path, path) && (r.service.is_none() || r.same_subject(&r.path, service))
-        })
+        self.rules.iter().any(|r| r.covers(path, service))
+    }
+
+    /// The rules that let `path` (with `service`) connect.
+    pub fn covering<'a>(&'a self, path: &'a str, service: Option<&'a str>) -> impl Iterator<Item = &'a Rule> + 'a {
+        self.rules.iter().filter(move |r| r.covers(path, service))
     }
 
     /// Turns every rule `versioned` has a pattern for into that pattern, and
@@ -464,6 +564,7 @@ impl Config {
                         m.source = Source::Manual;
                     }
                     m.added = m.added.min(rule.added);
+                    m.scope = m.scope.or(rule.scope);
                 }
                 None => merged.push(rule),
             }
@@ -478,7 +579,7 @@ impl Config {
             self.rules[i].inbound |= inbound;
             return false;
         }
-        self.rules.push(Rule { path, service, inbound, source, added: now(), exact: false });
+        self.rules.push(Rule { path, service, inbound, source, added: now(), exact: false, scope: None });
         true
     }
 }
@@ -500,6 +601,7 @@ mod tests {
             source: Source::Learned,
             added: 0,
             exact: false,
+            scope: None,
         };
         // What WFP reports for the same file.
         assert!(rule.same_subject(r"c:\users\émile\app\über.exe", None));
@@ -564,7 +666,7 @@ mod tests {
     }
 
     fn rule(path: &str, service: Option<&str>, inbound: bool, source: Source, added: u64) -> Rule {
-        Rule { path: path.into(), service: service.map(Into::into), inbound, source, added, exact: false }
+        Rule { path: path.into(), service: service.map(Into::into), inbound, source, added, exact: false, scope: None }
     }
 
     #[test]
@@ -694,5 +796,54 @@ mod tests {
         let r: Rule = serde_json::from_str(r#"{"path":"C:\\a.exe","inbound":false,"source":"manual","added":1}"#).unwrap();
         assert!(!r.exact);
         assert!(!serde_json::to_string(&r).unwrap().contains("exact"));
+    }
+
+    #[test]
+    fn the_kernel_is_local_by_default_and_rules_can_say_otherwise() {
+        // As saved before scopes existed: the kernel's rule becomes local.
+        let saved = r#"{"mode":"normal","rules":[
+            {"path":"System","inbound":false,"source":"learned","added":1},
+            {"path":"C:\\a.exe","inbound":false,"source":"manual","added":1}
+        ]}"#;
+        let mut cfg: Config = serde_json::from_str(saved).unwrap();
+        assert!(cfg.rules[0].local_only());
+        assert!(!cfg.rules[1].local_only());
+        // Only what was set is saved.
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("scope"));
+
+        cfg.rules[0].scope = Some(Scope::Any);
+        cfg.rules[1].scope = Some(Scope::Local);
+        let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(!back.rules[0].local_only());
+        assert!(back.rules[1].local_only());
+        assert!(serde_json::to_string(&back).unwrap().contains(r#""scope":"any""#));
+        assert_eq!(default_scope("system"), Scope::Local);
+    }
+
+    #[test]
+    fn abused_tools_are_recognised_only_where_windows_keeps_them() {
+        let win = crate::win::windows_dir();
+        for path in [
+            format!(r"{win}\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            format!(r"{win}\SysWOW64\rundll32.exe"),
+            format!(r"{win}\Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe"),
+            // As WFP reports it.
+            format!(r"{}\system32\curl.exe", win.to_lowercase()),
+            r"C:\Program Files\PowerShell\7\pwsh.exe".into(),
+            r"C:\Program Files\WindowsApps\Microsoft.PowerShell_*_x64__8wekyb3d8bbwe\pwsh.exe".into(),
+        ] {
+            assert!(abused_tool(&path), "{path}");
+        }
+        for path in [
+            r"C:\Program Files\Git\usr\bin\ssh.exe".to_string(),
+            r"C:\Program Files\Git\mingw64\bin\curl.exe".into(),
+            format!(r"{win}\System32\svchost.exe"),
+            format!(r"{win}\explorer.exe"),
+            // A folder that merely starts with the Windows folder's name.
+            format!(r"{win}Old\System32\powershell.exe"),
+            "System".into(),
+        ] {
+            assert!(!abused_tool(&path), "{path}");
+        }
     }
 }

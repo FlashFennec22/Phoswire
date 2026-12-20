@@ -19,6 +19,7 @@ features = [
     "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_Dns",
     "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WindowsFilteringPlatform",
     "Win32_Networking_WinHttp",
     "Win32_Networking_WinSock",

@@ -135,6 +135,61 @@ pub fn build_blocklist(nets: &[Net]) -> Vec<FilterSpec> {
         .collect()
 }
 
+/// What counts as the local network wherever the machine is: private and
+/// link-local addresses, broadcast and multicast.
+///
+/// Carrier-grade NAT space (100.64.0.0/10) is left out: there it is the
+/// provider's network, shared with its other customers.
+const LOCAL_NETS: &[&str] = &[
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "224.0.0.0/4",
+    "255.255.255.255/32",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+];
+
+/// On-link prefixes broader than these are not taken for the local
+/// network: no real network is that large, so it is a misconfiguration or
+/// someone on the network announcing it to widen what the kernel may reach.
+const MIN_ONLINK_V4: u8 = 8;
+const MIN_ONLINK_V6: u8 = 32;
+
+/// The networks a rule limited to the local network may reach (see
+/// [`config::Scope::Local`]): [`LOCAL_NETS`], plus the networks the machine
+/// is itself on. Those cover a LAN that uses public addresses, and IPv6,
+/// where machines on a LAN talk to each other by global address.
+pub fn local_nets() -> Vec<Net> {
+    local_nets_with(&win::onlink_prefixes())
+}
+
+fn local_nets_with(onlink: &[(IpAddr, u8)]) -> Vec<Net> {
+    let mut nets: Vec<Net> = LOCAL_NETS.iter().map(|s| Net::parse(s).expect("valid network")).collect();
+    let fixed = nets.len();
+    for &(addr, prefix) in onlink {
+        let min = if addr.is_ipv4() { MIN_ONLINK_V4 } else { MIN_ONLINK_V6 };
+        let Some(net) = Net::new(addr, prefix).filter(|_| prefix >= min) else { continue };
+        if !nets.iter().any(|n| n.covers(&net)) {
+            nets.push(net);
+        }
+    }
+    // A stable order, so the same networks always make the same filters.
+    nets[fixed..].sort();
+    nets
+}
+
+/// True when `addr` is on the local network as [`local_nets`] defines it.
+///
+/// The fixed networks are tried first, so the machine's addresses are only
+/// looked up for an address outside them.
+pub fn is_local(addr: IpAddr) -> bool {
+    LOCAL_NETS.iter().filter_map(|s| Net::parse(s)).any(|n| n.contains(addr))
+        || local_nets().iter().any(|n| n.contains(addr))
+}
+
 /// Builds the WFP application id for an executable path.
 pub fn app_id(path: &str) -> Result<Vec<u8>, String> {
     if path.eq_ignore_ascii_case(SYSTEM_APP) {
@@ -266,6 +321,8 @@ pub fn build_policy(cfg: &Config) -> (Vec<FilterSpec>, Vec<String>) {
         (Err(e), _) | (_, Err(e)) => warnings.push(format!("DNS client rule skipped: {e}")),
     }
 
+    // Looked up once, and only when some rule needs it.
+    let mut local: Option<Vec<Net>> = None;
     for rule in &cfg.rules {
         // Several application ids in one filter are ORed.
         let mut conds: Vec<Cond> = match rule_app_ids(rule, &mut warnings) {
@@ -286,12 +343,23 @@ pub fn build_policy(cfg: &Config) -> (Vec<FilterSpec>, Vec<String>) {
             }
         }
         let name = format!("Phoswire: {}", rule.subject());
+        let nets = rule.local_only().then(|| local.get_or_insert_with(local_nets).as_slice());
+        // Several remote networks in one filter are ORed too; each layer
+        // takes the networks of its own address family.
+        let conds_for = |layer: Layer| -> Vec<Cond> {
+            let mut c = conds.clone();
+            if let Some(nets) = nets {
+                let v6 = matches!(layer, Layer::ConnectV6 | Layer::AcceptV6);
+                c.extend(nets.iter().filter(|n| n.addr.is_ipv6() == v6).map(|&n| Cond::RemoteNet(n)));
+            }
+            c
+        };
         for layer in Layer::OUTBOUND {
-            specs.push(FilterSpec::permit(name.clone(), layer, W_APP, conds.clone()));
+            specs.push(FilterSpec::permit(name.clone(), layer, W_APP, conds_for(layer)));
         }
         if rule.inbound {
             for layer in Layer::INBOUND {
-                specs.push(FilterSpec::permit(name.clone(), layer, W_APP, conds.clone()));
+                specs.push(FilterSpec::permit(name.clone(), layer, W_APP, conds_for(layer)));
             }
         }
     }
@@ -807,7 +875,94 @@ mod tests {
     use crate::config::{Rule, Source};
 
     fn rule(path: &str, service: Option<&str>, inbound: bool) -> Rule {
-        Rule { path: path.into(), service: service.map(Into::into), inbound, source: Source::Manual, added: 0, exact: false }
+        Rule { path: path.into(), service: service.map(Into::into), inbound, source: Source::Manual, added: 0, exact: false, scope: None }
+    }
+
+    fn remote_nets(spec: &FilterSpec) -> Vec<Net> {
+        spec.conds.iter().filter_map(|c| if let Cond::RemoteNet(n) = c { Some(*n) } else { None }).collect()
+    }
+
+    #[test]
+    fn the_kernel_reaches_only_the_local_network() {
+        let mut anywhere = rule(&svchost(), Some("Dnscache"), false);
+        anywhere.scope = Some(config::Scope::Any);
+        let mut local_app = rule(&svchost(), Some("LanmanWorkstation"), true);
+        local_app.scope = Some(config::Scope::Local);
+        let cfg = Config { mode: Mode::Normal, rules: vec![rule(SYSTEM_APP, None, true), anywhere, local_app], ..Config::default() };
+        let (specs, warnings) = build_policy(&cfg);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let apps: Vec<_> = specs.iter().filter(|s| s.weight == W_APP).collect();
+        // System and the local service: 2 outbound and 2 inbound each; Dnscache: 2 outbound.
+        assert_eq!(apps.len(), 10);
+        let private = Net::parse("192.168.0.0/16").unwrap();
+        let link_local_v6 = Net::parse("fe80::/10").unwrap();
+        for spec in &apps {
+            let nets = remote_nets(spec);
+            if spec.name.contains("Dnscache") {
+                assert!(nets.is_empty(), "{}: a rule for anywhere has no address condition", spec.name);
+                continue;
+            }
+            let v6 = matches!(spec.layer, Layer::ConnectV6 | Layer::AcceptV6);
+            assert!(!nets.is_empty(), "{}", spec.name);
+            assert!(nets.iter().all(|n| n.addr.is_ipv6() == v6), "{}: {nets:?}", spec.name);
+            assert!(nets.contains(if v6 { &link_local_v6 } else { &private }), "{}: {nets:?}", spec.name);
+            // Nothing that would open the internet again.
+            for public in ["1.1.1.1", "2606:4700:4700::1111"] {
+                assert!(!nets.iter().any(|n| n.contains(public.parse().unwrap())), "{}: {nets:?}", spec.name);
+            }
+        }
+    }
+
+    #[test]
+    fn onlink_prefixes_widen_the_local_network_within_reason() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let onlink = [
+            (ip("192.168.1.20"), 24),   // already private
+            (ip("203.0.113.7"), 24),    // a LAN on public addresses
+            (ip("203.0.113.9"), 24),    // the same network again
+            (ip("2001:db8:1:2::5"), 64), // a global IPv6 LAN
+            (ip("198.51.100.1"), 4),    // absurdly broad: ignored
+            (ip("2001:db8::1"), 16),    // likewise
+            (ip("fe80::1"), 64),        // already link-local
+        ];
+        let nets = local_nets_with(&onlink);
+        let extra: Vec<String> = nets[LOCAL_NETS.len()..].iter().map(|n| n.to_string()).collect();
+        assert_eq!(extra, ["203.0.113.0/24", "2001:db8:1:2::/64"]);
+        assert!(is_local(ip("10.1.2.3")) && is_local(ip("fe80::1")) && is_local(ip("255.255.255.255")));
+        assert!(!is_local(ip("1.1.1.1")));
+        // Carrier-grade NAT is the provider's network, not ours.
+        assert!(!local_nets_with(&[]).iter().any(|n| n.contains(ip("100.64.0.1"))));
+        // On a real machine: whatever this machine is on counts.
+        for (addr, prefix) in win::onlink_prefixes() {
+            if prefix >= if addr.is_ipv4() { MIN_ONLINK_V4 } else { MIN_ONLINK_V6 } {
+                assert!(is_local(addr), "{addr}/{prefix}");
+            }
+        }
+    }
+
+    /// Needs an elevated prompt and a working internet connection:
+    /// `cargo test --lib local_scope -- --ignored --nocapture`.
+    /// Whitelists this test binary for the local network only and checks it
+    /// can no longer reach a public address, then for anywhere and checks
+    /// it can.
+    #[test]
+    #[ignore]
+    fn local_scope_keeps_a_program_off_the_internet() {
+        use std::net::{SocketAddr, TcpStream};
+        use std::time::Duration;
+        let target: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let reach = || TcpStream::connect_timeout(&target, Duration::from_secs(3)).is_ok();
+        let mut engine = Engine::open().expect("run elevated");
+        let me = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let policy = |scope| {
+            let mut r = rule(&me, None, false);
+            r.scope = Some(scope);
+            build_policy(&Config { mode: Mode::Normal, rules: vec![r], ..Config::default() }).0
+        };
+        engine.apply(&policy(config::Scope::Local)).unwrap();
+        assert!(!reach(), "a local-only rule should not reach {target}");
+        engine.apply(&policy(config::Scope::Any)).unwrap();
+        assert!(reach(), "a rule for anywhere should reach {target}");
     }
 
     fn svchost() -> String {

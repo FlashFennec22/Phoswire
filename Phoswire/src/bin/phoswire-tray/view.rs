@@ -478,7 +478,8 @@ fn subtitle(rule: &Rule) -> String {
         phoswire::config::Source::Learned => "learned",
     };
     let inbound = if rule.inbound { ", accepts inbound connections" } else { "" };
-    format!("{}    ({how}{inbound})", rule.path)
+    let local = if rule.local_only() { ", local network only" } else { "" };
+    format!("{}    ({how}{inbound}{local})", rule.path)
 }
 
 fn insert_group(lv: HWND, id: i32, header: &str, subtitle: &str) {
