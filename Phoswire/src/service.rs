@@ -477,24 +477,6 @@ impl Core {
                         ));
                     }
                 }
-                // Learned before learning knew to leave them out.
-                let mut abused: Vec<&str> = self
-                    .cfg
-                    .rules
-                    .iter()
-                    .filter(|r| r.source == Source::Learned && config::abused_tool(&r.path))
-                    .map(|r| r.path.rsplit('\\').next().unwrap_or(&r.path))
-                    .collect();
-                abused.sort_unstable_by_key(|n| n.to_lowercase());
-                abused.dedup_by_key(|n| n.to_lowercase());
-                if !abused.is_empty() {
-                    warnings.push(format!(
-                        "learned rules trust {}: built-in tools attackers often use to download and run code. \
-                         Learning no longer whitelists these; unless you use them yourself, remove them \
-                         (`phoswire list` marks them \"often abused\")",
-                        abused.join(", ")
-                    ));
-                }
                 Ok(Reply::Status(Status {
                     version: env!("CARGO_PKG_VERSION").into(),
                     mode: self.cfg.mode,
@@ -507,6 +489,8 @@ impl Core {
                     warnings,
                     unresolved: self.unresolved.clone(),
                     held: self.held.clone(),
+                    paranoid: self.cfg.paranoid,
+                    suspended: self.cfg.rules.iter().filter(|r| self.cfg.suspends(r)).count(),
                     counters: self.counters.clone(),
                 }))
             }
@@ -563,9 +547,16 @@ impl Core {
                         new.rules[i].inbound = false;
                     }
                 }
-                let old_scope = self.cfg.find(&target, service.as_deref()).map(|i| self.cfg.rules[i].scope());
-                if let (Some(scope), Some(i)) = (scope, new.find(&target, service.as_deref())) {
-                    new.rules[i].scope = Some(scope);
+                let old = self.cfg.find(&target, service.as_deref()).map(|i| &self.cfg.rules[i]);
+                let old_scope = old.map(|r| r.scope());
+                let was_suspended = old.is_some_and(|r| self.cfg.suspends(r));
+                if let Some(i) = new.find(&target, service.as_deref()) {
+                    // Allowing a rule by hand is a decision, whoever made it
+                    // first; in paranoid mode it also ends a suspension.
+                    new.rules[i].source = Source::Manual;
+                    if let Some(scope) = scope {
+                        new.rules[i].scope = Some(scope);
+                    }
                 }
                 let local_only = new.find(&target, service.as_deref()).is_some_and(|i| new.rules[i].local_only());
                 self.commit(new)?;
@@ -586,6 +577,7 @@ impl Core {
                     ));
                 }
                 done(match (added, rescoped) {
+                    _ if was_suspended => format!("allowed again (added by hand, so paranoid mode keeps it): {what}"),
                     (true, _) => format!("allowed: {what}"),
                     (false, true) if local_only => format!("now limited to the local network: {what}"),
                     (false, true) => format!("now allowed to reach anywhere: {what}"),
@@ -606,7 +598,8 @@ impl Core {
                 }
                 self.remove_at(index - 1)
             }
-            Request::List => Ok(Reply::Rules { rules: self.cfg.rules.clone() }),
+            Request::List => Ok(Reply::Rules { rules: self.cfg.rules.clone(), paranoid: self.cfg.paranoid }),
+            Request::SetParanoid { on } => self.set_paranoid(on),
             Request::Blocked => {
                 let mut entries: Vec<Blocked> = self.blocked.values().cloned().collect();
                 entries.sort_by_key(|b| std::cmp::Reverse(b.last));
@@ -618,7 +611,8 @@ impl Core {
             }
             // Normally answered by `answer` without the lock; kept for completeness.
             Request::Connections => {
-                Ok(Reply::Connections { mode: self.cfg.mode, apps: conns::collect(&self.cfg.rules) })
+                let rules: Vec<_> = self.cfg.active_rules().cloned().collect();
+                Ok(Reply::Connections { mode: self.cfg.mode, paranoid: self.cfg.paranoid, apps: conns::collect(&rules) })
             }
             Request::BlocklistAdd { name, path: Some(path), url: None } => self.add_blocklist(name, path),
             Request::BlocklistAdd { path: Some(_), url: Some(_), .. } => Err("give a file or --url, not both".into()),
@@ -910,6 +904,37 @@ impl Core {
         result
     }
 
+    /// Switches paranoid mode. Learned rules for the abused tools are
+    /// suspended or brought back, never deleted, so switching is safe to try.
+    fn set_paranoid(&mut self, on: bool) -> Result<Reply, String> {
+        let mut new = self.cfg.clone();
+        new.paranoid = on;
+        let affected: Vec<String> = new
+            .rules
+            .iter()
+            .filter(|r| config::suspended(true, r))
+            .map(|r| r.subject())
+            .collect();
+        self.commit(new)?;
+        log(&format!("paranoid mode {}", if on { "on" } else { "off" }));
+        let mut message = format!("paranoid mode: {}", if on { "on" } else { "off" });
+        message.push_str(if on {
+            "\nBuilt-in tools attackers often use (PowerShell, rundll32, mshta, certutil, ...) can connect only if \
+             allowed by hand, even while learning."
+        } else {
+            "\nBuilt-in tools attackers often use are treated like any other program again."
+        });
+        if !affected.is_empty() {
+            message.push_str(&format!(
+                "\n{} learned rule(s) {}:\n  {}",
+                affected.len(),
+                if on { "suspended (`phoswire allow <path>` keeps one)" } else { "back in force" },
+                affected.join("\n  ")
+            ));
+        }
+        Ok(Reply::Done { message })
+    }
+
     fn remove_at(&mut self, index: usize) -> Result<Reply, String> {
         let mut new = self.cfg.clone();
         let rule = new.rules.remove(index);
@@ -996,10 +1021,11 @@ impl Core {
         self.counters.learned_from_events += self.learn(path, services, "net event");
     }
 
-    /// Leaves a built-in tool attackers often use out of the whitelist, and
-    /// says so once per learning session: in `status`, and in the log, which
-    /// outlives a restart. Outbound stays open while learning, so the tool
-    /// still connects; it is blocked once learning ends, unless allowed.
+    /// In paranoid mode, leaves a built-in tool attackers often use out of
+    /// the whitelist, and says so once per learning session: in `status`, and
+    /// in the log, which outlives a restart. The tools paranoid mode finds
+    /// on disk are blocked while learning and never get here; this catches
+    /// copies elsewhere in the Windows folder, which connected.
     fn hold(&mut self, path: String, how: &str) {
         // Full is practically impossible (each tool in at most a few
         // folders), but must not turn into a log line per connection.
@@ -1182,7 +1208,7 @@ impl Core {
     fn learn(&mut self, path: String, services: Vec<String>, how: &str) -> u64 {
         // Checked first, and cheaply: these connect over and over while
         // learning, and none of them is to be whitelisted.
-        if config::abused_tool(&path) {
+        if self.cfg.paranoid && config::abused_tool(&path) {
             self.hold(path, how);
             return 0;
         }
@@ -1436,11 +1462,12 @@ fn answer(core: &Mutex<Core>, req: Request) -> Reply {
             }
         }
         Request::Connections => {
-            let (mode, rules) = {
+            let (mode, paranoid, rules) = {
                 let core = core.lock().unwrap();
-                (core.cfg.mode, core.cfg.rules.clone())
+                let rules: Vec<_> = core.cfg.active_rules().cloned().collect();
+                (core.cfg.mode, core.cfg.paranoid, rules)
             };
-            Reply::Connections { mode, apps: conns::collect(&rules) }
+            Reply::Connections { mode, paranoid, apps: conns::collect(&rules) }
         }
         req => core.lock().unwrap().handle(req),
     }

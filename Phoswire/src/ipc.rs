@@ -102,6 +102,8 @@ pub enum Request {
         force: bool,
     },
     BlocklistRemove { name: String },
+    /// Switch paranoid mode on or off (see [`crate::config::Config::paranoid`]).
+    SetParanoid { on: bool },
     Blocklists,
     /// Connections stopped by a blocklist since the service started.
     BlocklistHits,
@@ -147,6 +149,11 @@ pub struct Status {
     /// and deliberately not whitelisted (see [`crate::config::abused_tool`]).
     #[serde(default)]
     pub held: Vec<String>,
+    #[serde(default)]
+    pub paranoid: bool,
+    /// Learned rules paranoid mode holds out of force.
+    #[serde(default)]
+    pub suspended: usize,
     #[serde(default)]
     pub counters: Counters,
 }
@@ -203,9 +210,20 @@ pub struct Blocked {
 pub enum Reply {
     Done { message: String },
     Status(Status),
-    Rules { rules: Vec<Rule> },
+    Rules {
+        rules: Vec<Rule>,
+        /// Whether paranoid mode is on, which suspends some of `rules` (see
+        /// [`crate::config::suspended`]). Older services leave it out.
+        #[serde(default)]
+        paranoid: bool,
+    },
     Blocked { entries: Vec<Blocked> },
-    Connections { mode: Mode, apps: Vec<AppConnections> },
+    Connections {
+        mode: Mode,
+        #[serde(default)]
+        paranoid: bool,
+        apps: Vec<AppConnections>,
+    },
     Blocklists {
         lists: Vec<BlocklistInfo>,
         filters: usize,

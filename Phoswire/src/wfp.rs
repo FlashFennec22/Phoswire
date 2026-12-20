@@ -40,7 +40,11 @@ const FILTER_NOT_FOUND: u32 = windows_sys::Win32::Foundation::FWP_E_FILTER_NOT_F
 
 const W_BLOCK: u8 = 0;
 const W_LEARN: u8 = 1;
+/// Above learning's catch-all permit, below every rule: in paranoid mode
+/// the abused tools stay blocked while learning, unless allowed by hand.
+const W_PARANOID: u8 = 4;
 const W_APP: u8 = 8;
+const _: () = assert!(W_LEARN < W_PARANOID && W_PARANOID < W_APP);
 const W_ESSENTIAL: u8 = 12;
 const W_LOOPBACK: u8 = 15;
 
@@ -323,7 +327,7 @@ pub fn build_policy(cfg: &Config) -> (Vec<FilterSpec>, Vec<String>) {
 
     // Looked up once, and only when some rule needs it.
     let mut local: Option<Vec<Net>> = None;
-    for rule in &cfg.rules {
+    for rule in cfg.active_rules() {
         // Several application ids in one filter are ORed.
         let mut conds: Vec<Cond> = match rule_app_ids(rule, &mut warnings) {
             Ok(ids) if ids.is_empty() => continue,
@@ -369,6 +373,28 @@ pub fn build_policy(cfg: &Config) -> (Vec<FilterSpec>, Vec<String>) {
         // generate are what the learner listens for.
         for layer in Layer::OUTBOUND {
             specs.push(FilterSpec::permit("Phoswire: learning", layer, W_LEARN, vec![]));
+        }
+        // In normal mode the default block already stops them.
+        if cfg.paranoid {
+            let mut apps: Vec<Cond> = Vec::new();
+            for path in config::abused_tool_files() {
+                match app_id(&path) {
+                    Ok(id) if !apps.contains(&Cond::App(id.clone())) => apps.push(Cond::App(id)),
+                    Ok(_) => {}
+                    Err(e) => warnings.push(format!("paranoid mode cannot block {path} while learning: {e}")),
+                }
+            }
+            if !apps.is_empty() {
+                for layer in Layer::OUTBOUND {
+                    specs.push(FilterSpec {
+                        name: "Phoswire: paranoid mode".into(),
+                        layer,
+                        permit: false,
+                        weight: W_PARANOID,
+                        conds: apps.clone(),
+                    });
+                }
+            }
         }
     }
     let blocked: &[Layer] = if cfg.mode == Mode::Learning { &Layer::INBOUND } else { &Layer::ALL };
@@ -914,6 +940,44 @@ mod tests {
     }
 
     #[test]
+    fn paranoid_mode_blocks_abused_tools_while_learning() {
+        let ps = format!(r"{}\System32\WindowsPowerShell\v1.0\powershell.exe", win::windows_dir());
+        let rundll = format!(r"{}\System32\rundll32.exe", win::windows_dir());
+        let mut learned = rule(&ps, None, false);
+        learned.source = Source::Learned;
+        let manual = rule(&rundll, None, false);
+        let cfg = |mode, paranoid| Config { mode, paranoid, rules: vec![learned.clone(), manual.clone()], ..Config::default() };
+        let named = |specs: &[FilterSpec], path: &str| {
+            specs.iter().filter(|s| s.weight == W_APP && s.name.eq_ignore_ascii_case(&format!("Phoswire: {path}"))).count()
+        };
+        let paranoid_blocks = |specs: &[FilterSpec]| specs.iter().filter(|s| s.weight == W_PARANOID).cloned().collect::<Vec<_>>();
+
+        // Off: both rules in force, nothing extra.
+        let (specs, _) = build_policy(&cfg(Mode::Learning, false));
+        assert_eq!((named(&specs, &ps), named(&specs, &rundll)), (2, 2));
+        assert!(paranoid_blocks(&specs).is_empty());
+
+        // On, learning: the learned rule is suspended, the manual one stays,
+        // and the tools are blocked above the catch-all, below the rules.
+        let (specs, warnings) = build_policy(&cfg(Mode::Learning, true));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!((named(&specs, &ps), named(&specs, &rundll)), (0, 2));
+        let blocks = paranoid_blocks(&specs);
+        assert_eq!(blocks.len(), 2);
+        let ps_id = Cond::App(app_id(&ps).unwrap());
+        for b in &blocks {
+            assert!(!b.permit && !b.layer.is_inbound());
+            assert!(b.conds.contains(&ps_id), "powershell.exe is not blocked");
+            assert!(b.conds.iter().all(|c| matches!(c, Cond::App(_))));
+        }
+
+        // On, normal: the default block does the job; no extra filters.
+        let (specs, _) = build_policy(&cfg(Mode::Normal, true));
+        assert!(paranoid_blocks(&specs).is_empty());
+        assert_eq!((named(&specs, &ps), named(&specs, &rundll)), (0, 2));
+    }
+
+    #[test]
     fn onlink_prefixes_widen_the_local_network_within_reason() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
         let onlink = [
@@ -963,6 +1027,34 @@ mod tests {
         assert!(!reach(), "a local-only rule should not reach {target}");
         engine.apply(&policy(config::Scope::Any)).unwrap();
         assert!(reach(), "a rule for anywhere should reach {target}");
+    }
+
+    /// Needs an elevated prompt, a working internet connection, and the
+    /// Phoswire service stopped (it owns the sublayer):
+    /// `cargo test --lib paranoid_learning -- --ignored --nocapture`.
+    /// In learning mode, PowerShell reaches a public address with paranoid
+    /// mode off, and does not with it on.
+    #[test]
+    #[ignore]
+    fn paranoid_learning_keeps_powershell_off_the_network() {
+        let reach = || {
+            std::process::Command::new(format!(r"{}\System32\WindowsPowerShell\v1.0\powershell.exe", win::windows_dir()))
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    // A blocked connection makes `Wait` throw rather than return false.
+                    "$c = New-Object Net.Sockets.TcpClient; \
+                     try { if ($c.ConnectAsync('1.1.1.1', 443).Wait(3000) -and $c.Connected) { exit 0 } } catch {}; exit 1",
+                ])
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        let mut engine = Engine::open().expect("run elevated, with the service stopped");
+        let policy = |paranoid| build_policy(&Config { mode: Mode::Learning, paranoid, ..Config::default() }).0;
+        engine.apply(&policy(false)).unwrap();
+        assert!(reach(), "learning should let PowerShell through with paranoid mode off");
+        engine.apply(&policy(true)).unwrap();
+        assert!(!reach(), "paranoid mode should block PowerShell while learning");
     }
 
     fn svchost() -> String {

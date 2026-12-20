@@ -8,7 +8,7 @@
 //! (`manage`) and the IP blocklists (`blocklists`) happens in separate
 //! windows that run with administrator rights, started from the tray menu
 //! through UAC. Starting and stopping the
-//! service and switching learning mode on and off (`control`) likewise run in
+//! service and switching learning and paranoid mode on and off (`control`) likewise run in
 //! a short-lived elevated copy of this program.
 //!
 //!   phoswire-tray            open the window (or bring it up if running)
@@ -18,7 +18,7 @@
 //!   phoswire-tray --blocklists
 //!                            open the blocklists window (asks for
 //!                            administrator rights)
-//!   phoswire-tray --control start|stop|learning-on|learning-off
+//!   phoswire-tray --control start|stop|learning-on|learning-off|paranoid-on|paranoid-off
 //!                            do that one thing (asks for administrator
 //!                            rights)
 //!   phoswire-tray --preview  without the service: every program with a
@@ -95,6 +95,7 @@ const IDM_STOP: usize = 5;
 const IDM_LEARNING: usize = 6;
 const IDM_HITS: usize = 7;
 const IDM_BLOCKLISTS: usize = 8;
+const IDM_PARANOID: usize = 9;
 
 /// How often the list is refreshed while the window is open, and the tray
 /// tooltip while it is not.
@@ -109,7 +110,7 @@ const HITS_POLL: Duration = Duration::from_secs(5);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 enum Snapshot {
-    Ok { mode: Mode, apps: Vec<AppConnections> },
+    Ok { mode: Mode, paranoid: bool, apps: Vec<AppConnections> },
     /// The service is installed but not running.
     Stopped,
     Err(String),
@@ -334,10 +335,10 @@ fn main() {
 /// connection table alone.
 fn fetch(preview: bool) -> Snapshot {
     if preview {
-        return Snapshot::Ok { mode: Mode::Normal, apps: preview_apps() };
+        return Snapshot::Ok { mode: Mode::Normal, paranoid: false, apps: preview_apps() };
     }
     match ipc::view_request(&Request::Connections) {
-        Ok(Reply::Connections { mode, apps }) => Snapshot::Ok { mode, apps },
+        Ok(Reply::Connections { mode, paranoid, apps }) => Snapshot::Ok { mode, paranoid, apps },
         Ok(Reply::Error { message }) => Snapshot::Err(message),
         Ok(_) => Snapshot::Err("unexpected answer from the service".into()),
         Err(_) if service::running() == Some(false) => Snapshot::Stopped,
@@ -498,7 +499,7 @@ impl App {
                 "Phoswire: stopped".to_string(),
             ),
             Some(Snapshot::Err(e)) => (format!("Not connected: {e}"), "Phoswire: service unreachable".to_string()),
-            Some(Snapshot::Ok { mode, apps }) => {
+            Some(Snapshot::Ok { mode, apps, .. }) => {
                 let total: usize = apps.iter().map(|a| a.connections.len()).sum();
                 let busy = apps.iter().filter(|a| !a.connections.is_empty()).count();
                 let mode_text = match (self.preview, mode) {
@@ -542,6 +543,11 @@ impl App {
     /// Whether the service last said it is in learning mode.
     fn learning(&self) -> bool {
         matches!(self.snapshot, Some(Snapshot::Ok { mode: Mode::Learning, .. }))
+    }
+
+    /// Whether the service last said paranoid mode is on.
+    fn paranoid(&self) -> bool {
+        matches!(self.snapshot, Some(Snapshot::Ok { paranoid: true, .. }))
     }
 
     /// Looks at the service again now, after it was started, stopped or
@@ -630,6 +636,7 @@ fn tray_menu(hwnd: HWND) {
     // be asked.
     let running = service::running();
     let learning = with_app(|a| a.learning()).unwrap_or(false);
+    let paranoid = with_app(|a| a.paranoid()).unwrap_or(false);
     let enabled = |on: bool| if on { MF_ENABLED } else { MF_GRAYED };
     unsafe {
         let menu = CreatePopupMenu();
@@ -645,6 +652,12 @@ fn tray_menu(hwnd: HWND) {
             MF_STRING | enabled(running == Some(true)) | if learning { MF_CHECKED } else { MF_UNCHECKED },
             IDM_LEARNING,
             w!("&Learning mode"),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING | enabled(running == Some(true)) | if paranoid { MF_CHECKED } else { MF_UNCHECKED },
+            IDM_PARANOID,
+            w!("&Paranoid mode"),
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("E&xit tray icon"));
@@ -708,6 +721,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let action = match with_app(|a| a.learning()) {
                         Some(true) => control::Action::LearningOff,
                         _ => control::Action::LearningOn,
+                    };
+                    control::launch(hwnd, action, WM_CONTROL_DONE);
+                }
+                IDM_PARANOID => {
+                    let action = match with_app(|a| a.paranoid()) {
+                        Some(true) => control::Action::ParanoidOff,
+                        _ => control::Action::ParanoidOn,
                     };
                     control::launch(hwnd, action, WM_CONTROL_DONE);
                 }
