@@ -1,4 +1,4 @@
-//! Starting and stopping the service and switching learning mode from the
+//! Starting and stopping the service and switching learning and paranoid mode from the
 //! tray menu.
 //!
 //! Like the whitelist window, these need administrator rights the tray does
@@ -33,20 +33,27 @@ pub enum Action {
     Stop,
     LearningOn,
     LearningOff,
+    ParanoidOn,
+    ParanoidOff,
 }
 
 impl Action {
+    const ALL: [Action; 6] =
+        [Action::Start, Action::Stop, Action::LearningOn, Action::LearningOff, Action::ParanoidOn, Action::ParanoidOff];
+
     fn arg(self) -> &'static str {
         match self {
             Action::Start => "start",
             Action::Stop => "stop",
             Action::LearningOn => "learning-on",
             Action::LearningOff => "learning-off",
+            Action::ParanoidOn => "paranoid-on",
+            Action::ParanoidOff => "paranoid-off",
         }
     }
 
     fn parse(s: &str) -> Option<Action> {
-        [Action::Start, Action::Stop, Action::LearningOn, Action::LearningOff].into_iter().find(|a| a.arg() == s)
+        Action::ALL.into_iter().find(|a| a.arg() == s)
     }
 
     fn what(self) -> &'static str {
@@ -55,18 +62,22 @@ impl Action {
             Action::Stop => "stop Phoswire",
             Action::LearningOn => "switch on learning mode",
             Action::LearningOff => "switch off learning mode",
+            Action::ParanoidOn => "switch on paranoid mode",
+            Action::ParanoidOff => "switch off paranoid mode",
         }
     }
 
     /// Does it, with administrator rights.
     fn perform(self) -> Result<(), String> {
-        let mode = match self {
+        let request = match self {
             Action::Start => return service::start().map(drop),
             Action::Stop => return service::stop().map(drop),
-            Action::LearningOn => Mode::Learning,
-            Action::LearningOff => Mode::Normal,
+            Action::LearningOn => Request::SetMode { mode: Mode::Learning, hours: None },
+            Action::LearningOff => Request::SetMode { mode: Mode::Normal, hours: None },
+            Action::ParanoidOn => Request::SetParanoid { on: true },
+            Action::ParanoidOff => Request::SetParanoid { on: false },
         };
-        match ipc::request(&Request::SetMode { mode, hours: None })? {
+        match ipc::request(&request)? {
             Reply::Done { .. } => Ok(()),
             Reply::Error { message } => Err(message),
             _ => Err("unexpected answer from the service".into()),
@@ -101,7 +112,7 @@ pub fn run(args: &[String]) {
         .and_then(|i| args.get(i + 1))
         .and_then(|a| Action::parse(a));
     let Some(action) = action else {
-        message(null_mut(), "Unknown action. Use --control start, stop, learning-on or learning-off.");
+        message(null_mut(), "Unknown action. Use --control start, stop, learning-on, learning-off, paranoid-on or paranoid-off.");
         return;
     };
     if !win::is_elevated() {

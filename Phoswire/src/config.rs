@@ -89,9 +89,10 @@ pub fn default_scope(path: &str) -> Scope {
 /// attackers use to download and run code, or to send data out, because
 /// they are on every machine and trusted by default. File names, lower case.
 ///
-/// Learning mode never whitelists these on its own: a program that uses
-/// one in the background would otherwise leave it trusted for good, and
-/// with it whatever else runs it.
+/// Paranoid mode ([`Config::paranoid`]) keeps these off the network unless
+/// allowed by hand: a program that uses one in the background would
+/// otherwise get it learned and trusted for good, and with it whatever else
+/// runs it.
 const ABUSED_TOOLS: &[&str] = &[
     "bitsadmin.exe",
     "certutil.exe",
@@ -134,6 +135,53 @@ pub fn abused_tool(path: &str) -> bool {
     }
     let windows = format!("{}\\", crate::win::windows_dir()).to_lowercase();
     path.to_lowercase().starts_with(&windows)
+}
+
+/// The abused tools installed where Windows and PowerShell 7 put them, for
+/// paranoid mode to block by path while learning. Copies elsewhere in the
+/// Windows folder (`WinSxS`) are not looked for: there are tens of
+/// thousands of folders there. Learning still never whitelists them.
+pub fn abused_tool_files() -> Vec<String> {
+    let win = crate::win::windows_dir();
+    let mut dirs = vec![win.to_string()];
+    for sys in ["System32", "SysWOW64"] {
+        dirs.push(format!(r"{win}\{sys}"));
+        dirs.push(format!(r"{win}\{sys}\WindowsPowerShell\v1.0"));
+        dirs.push(format!(r"{win}\{sys}\OpenSSH"));
+    }
+    let subdirs = |dir: String, keep: fn(&str) -> bool| -> Vec<String> {
+        let Ok(entries) = fs::read_dir(&dir) else { return Vec::new() };
+        entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|e| e.file_name().to_str().map(String::from))
+            .filter(|name| keep(name))
+            .map(|name| format!(r"{dir}\{name}"))
+            .collect()
+    };
+    for framework in ["Framework", "Framework64"] {
+        dirs.extend(subdirs(format!(r"{win}\Microsoft.NET\{framework}"), |_| true));
+    }
+    let program_files = crate::win::program_files();
+    dirs.extend(subdirs(format!(r"{program_files}\PowerShell"), |_| true));
+    dirs.extend(subdirs(format!(r"{program_files}\WindowsApps"), |n| n.to_lowercase().starts_with("microsoft.powershell")));
+    let mut files = Vec::new();
+    for dir in &dirs {
+        for name in ABUSED_TOOLS {
+            let path = format!(r"{dir}\{name}");
+            if abused_tool(&path) && fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+/// True for a rule paranoid mode holds out of force: one learning made for
+/// an abused tool. Rules added by hand stay in force, so a tool can still
+/// be used by allowing it deliberately.
+pub fn suspended(paranoid: bool, rule: &Rule) -> bool {
+    paranoid && rule.source == Source::Learned && abused_tool(&rule.path)
 }
 
 /// Compares names the way Windows does: ignoring case for every letter, not
@@ -361,6 +409,12 @@ pub struct Config {
     /// `blocklists\<name>.txt` (see [`crate::blocklist`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocklists: Vec<BlocklistInfo>,
+    /// Paranoid mode: the built-in tools attackers often use ([`abused_tool`])
+    /// stay off the network unless allowed by hand. Learning never
+    /// whitelists them and blocks them while it runs, and the rules learning
+    /// made for them before are suspended ([`suspended`]), not deleted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paranoid: bool,
 }
 
 /// An imported IP blocklist.
@@ -400,7 +454,14 @@ fn is_zero(n: &u64) -> bool {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { mode: Mode::Normal, learning_since: None, learning_until: None, rules: Vec::new(), blocklists: Vec::new() }
+        Config {
+            mode: Mode::Normal,
+            learning_since: None,
+            learning_until: None,
+            rules: Vec::new(),
+            blocklists: Vec::new(),
+            paranoid: false,
+        }
     }
 }
 
@@ -499,15 +560,25 @@ impl Config {
         })
     }
 
-    /// True when `path` is already covered: exactly, by a version pattern,
-    /// or by a rule for the whole executable.
-    pub fn covers(&self, path: &str, service: Option<&str>) -> bool {
-        self.rules.iter().any(|r| r.covers(path, service))
+    /// True when paranoid mode holds `rule` out of force (see [`suspended`]).
+    pub fn suspends(&self, rule: &Rule) -> bool {
+        suspended(self.paranoid, rule)
     }
 
-    /// The rules that let `path` (with `service`) connect.
+    /// The rules in force: all of them but those paranoid mode suspends.
+    pub fn active_rules(&self) -> impl Iterator<Item = &Rule> {
+        self.rules.iter().filter(|r| !self.suspends(r))
+    }
+
+    /// True when `path` is already covered by a rule in force: exactly, by a
+    /// version pattern, or by a rule for the whole executable.
+    pub fn covers(&self, path: &str, service: Option<&str>) -> bool {
+        self.active_rules().any(|r| r.covers(path, service))
+    }
+
+    /// The rules in force that let `path` (with `service`) connect.
     pub fn covering<'a>(&'a self, path: &'a str, service: Option<&'a str>) -> impl Iterator<Item = &'a Rule> + 'a {
-        self.rules.iter().filter(move |r| r.covers(path, service))
+        self.active_rules().filter(move |r| r.covers(path, service))
     }
 
     /// Turns every rule `versioned` has a pattern for into that pattern, and
@@ -845,5 +916,49 @@ mod tests {
         ] {
             assert!(!abused_tool(&path), "{path}");
         }
+    }
+
+    #[test]
+    fn paranoid_mode_suspends_only_learned_rules_for_abused_tools() {
+        let ps = format!(r"{}\System32\WindowsPowerShell\v1.0\powershell.exe", crate::win::windows_dir());
+        let rundll = format!(r"{}\System32\rundll32.exe", crate::win::windows_dir());
+        let mut cfg = Config {
+            rules: vec![
+                rule(&ps, None, false, Source::Learned, 1),
+                rule(&rundll, None, false, Source::Manual, 1),
+                rule(r"C:\P\app.exe", None, false, Source::Learned, 1),
+            ],
+            ..Config::default()
+        };
+        // Off: every rule is in force.
+        assert_eq!(cfg.active_rules().count(), 3);
+        assert!(cfg.covers(&ps.to_lowercase(), None));
+
+        cfg.paranoid = true;
+        assert!(cfg.suspends(&cfg.rules[0]));
+        assert!(!cfg.suspends(&cfg.rules[1]), "a rule added by hand stays in force");
+        assert!(!cfg.suspends(&cfg.rules[2]));
+        assert_eq!(cfg.active_rules().count(), 2);
+        assert!(!cfg.covers(&ps.to_lowercase(), None));
+        assert!(cfg.covers(&rundll, None));
+        // Suspended, not deleted: still found for `allow` and `remove`.
+        assert_eq!(cfg.find(&ps, None), Some(0));
+
+        // Saved only when on, and configs without it parse as off.
+        assert!(serde_json::to_string(&cfg).unwrap().contains(r#""paranoid":true"#));
+        assert!(!serde_json::to_string(&Config::default()).unwrap().contains("paranoid"));
+        let old: Config = serde_json::from_str(r#"{"mode":"normal","rules":[]}"#).unwrap();
+        assert!(!old.paranoid);
+    }
+
+    #[test]
+    fn the_abused_tools_on_disk_are_found() {
+        let files = abused_tool_files();
+        let ps = format!(r"{}\System32\WindowsPowerShell\v1.0\powershell.exe", crate::win::windows_dir());
+        let rundll = format!(r"{}\System32\rundll32.exe", crate::win::windows_dir());
+        for want in [&ps, &rundll] {
+            assert!(files.iter().any(|f| f.eq_ignore_ascii_case(want)), "{want} not in {files:?}");
+        }
+        assert!(files.iter().all(|f| abused_tool(f)), "{files:?}");
     }
 }

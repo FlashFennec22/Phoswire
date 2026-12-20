@@ -69,6 +69,8 @@ struct Manager {
     /// The rules as last read from the service, in the order shown. A row's
     /// `lParam` is its index here.
     rules: Vec<Rule>,
+    /// Whether paranoid mode is on, which suspends some of `rules`.
+    paranoid: bool,
     /// The service's answer the list was built from, to rebuild only on change.
     shown: Option<String>,
     /// Why the service could not be asked, if it could not.
@@ -195,6 +197,7 @@ pub fn run(args: &[String]) {
             font: null_mut(),
             dpi,
             rules: Vec::new(),
+            paranoid: false,
             shown: None,
             error: None,
             note: None,
@@ -296,11 +299,12 @@ impl Manager {
     /// Reads the whitelist again, and rebuilds the list if it changed.
     fn refresh(&mut self) {
         match ipc::request(&Request::List) {
-            Ok(Reply::Rules { rules }) => {
+            Ok(Reply::Rules { rules, paranoid }) => {
                 self.error = None;
-                let answer = serde_json::to_string(&rules).unwrap_or_default();
+                let answer = format!("{paranoid} {}", serde_json::to_string(&rules).unwrap_or_default());
                 if self.shown.as_deref() != Some(answer.as_str()) {
                     self.shown = Some(answer);
+                    self.paranoid = paranoid;
                     self.rebuild(rules);
                 }
             }
@@ -328,7 +332,7 @@ impl Manager {
             SendMessageW(self.list, LVM_DELETEALLITEMS, 0, 0);
             let mut first_selected = None;
             for (i, rule) in self.rules.iter().enumerate() {
-                let texts = row_texts(rule);
+                let texts = row_texts(rule, self.paranoid);
                 let mut first = wide(&texts[0]);
                 let mut item: LVITEMW = zeroed();
                 item.mask = LVIF_TEXT | LVIF_PARAM;
@@ -447,7 +451,7 @@ fn display_name(rule: &Rule) -> String {
     }
 }
 
-fn row_texts(rule: &Rule) -> [String; 5] {
+fn row_texts(rule: &Rule, paranoid: bool) -> [String; 5] {
     let source = match rule.source {
         Source::Manual => "by hand",
         Source::Learned => "learned",
@@ -467,7 +471,9 @@ fn row_texts(rule: &Rule) -> [String; 5] {
     if rule.local_only() {
         notes.push("local network only");
     }
-    if config::abused_tool(&rule.path) {
+    if config::suspended(paranoid, rule) {
+        notes.push("often abused, suspended by paranoid mode");
+    } else if config::abused_tool(&rule.path) {
         notes.push("often abused");
     }
     [display_name(rule), rule.path.clone(), source.into(), age(rule.added), notes.join(", ")]

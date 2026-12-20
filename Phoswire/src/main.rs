@@ -87,6 +87,13 @@ enum Command {
         #[command(subcommand)]
         action: BlocklistCommand,
     },
+    /// Paranoid mode, `on` or `off`: built-in tools attackers often use
+    /// (PowerShell, rundll32, mshta, certutil, ...) connect only if allowed by
+    /// hand, even while learning. Learned rules for them are suspended, not deleted.
+    Paranoid {
+        #[arg(value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
+        on: bool,
+    },
     /// Run the firewall in this console instead of as a service (elevated; for testing)
     Run,
     /// Service entry point, used by the service control manager
@@ -154,6 +161,7 @@ fn run(command: Command) -> Result<(), String> {
         }
         Command::Status => Request::Status,
         Command::Mode { mode, hours } => Request::SetMode { mode, hours },
+        Command::Paranoid { on } => Request::SetParanoid { on },
         Command::Allow { path, service, inbound, outbound_only, exact, local, anywhere } => {
             let path = win::resolve_path(&path)?;
             if config::abused_tool(&path) {
@@ -250,6 +258,12 @@ fn print_reply(reply: Reply) -> Result<(), String> {
                 Mode::Disabled => println!("  Phoswire is not filtering; only Windows Firewall applies."),
                 Mode::Normal => {}
             }
+            if s.paranoid {
+                println!("  paranoid: on; built-in tools attackers often use connect only if allowed by hand");
+                if s.suspended > 0 {
+                    println!("  {} learned rule(s) for such tools suspended; `phoswire list` shows them", s.suspended);
+                }
+            }
             let c = &s.counters;
             println!(
                 "  events:  {} allowed, {} dropped, {} ignored",
@@ -269,14 +283,14 @@ fn print_reply(reply: Reply) -> Result<(), String> {
                 }
             }
             if !s.held.is_empty() {
-                println!("  seen while learning but not whitelisted (built-in tools attackers often use;");
-                println!("  blocked once learning ends; `phoswire allow <path>` if you use them yourself):");
+                println!("  seen while learning but not whitelisted (paranoid mode: built-in tools attackers often");
+                println!("  use; blocked once learning ends; `phoswire allow <path>` if you use them yourself):");
                 for h in &s.held {
                     println!("    {h}");
                 }
             }
         }
-        Reply::Rules { rules } => {
+        Reply::Rules { rules, paranoid } => {
             if rules.is_empty() {
                 println!("The whitelist is empty.");
             }
@@ -301,7 +315,9 @@ fn print_reply(reply: Reply) -> Result<(), String> {
                 if r.local_only() {
                     tags.push("local network only".into());
                 }
-                if config::abused_tool(&r.path) {
+                if config::suspended(paranoid, r) {
+                    tags.push("often abused, suspended by paranoid mode".into());
+                } else if config::abused_tool(&r.path) {
                     tags.push("often abused".into());
                 }
                 println!("{:>3}  {}  ({}, {})", i + 1, r.subject(), tags.join(", "), age(r.added));
@@ -315,7 +331,9 @@ fn print_reply(reply: Reply) -> Result<(), String> {
             if rules.iter().any(|r| config::abused_tool(&r.path)) {
                 println!();
                 println!("\"often abused\" marks a tool that comes with Windows and that attackers use to download and run");
-                println!("code; learning mode never whitelists these. Keep such a rule only if you use the tool yourself.");
+                println!("code. Keep such a rule only if you use the tool yourself. `phoswire paranoid on` keeps these");
+                println!("tools off the network unless allowed by hand: learned rules for them are suspended, not deleted,");
+                println!("and learning never whitelists them.");
             }
             if unprotected {
                 println!();
@@ -444,5 +462,14 @@ mod tests {
         assert!(matches!(parse(&["--local"]).map(|c| c.command), Ok(Command::Allow { local: true, anywhere: false, .. })));
         assert!(matches!(parse(&[]).map(|c| c.command), Ok(Command::Allow { local: false, anywhere: false, .. })));
         assert!(parse(&["--local", "--anywhere"]).is_err());
+    }
+
+    #[test]
+    fn paranoid_takes_on_or_off() {
+        let parse = |arg: &str| Cli::try_parse_from(["phoswire", "paranoid", arg]).map(|c| c.command);
+        assert!(matches!(parse("on"), Ok(Command::Paranoid { on: true })));
+        assert!(matches!(parse("off"), Ok(Command::Paranoid { on: false })));
+        assert!(parse("maybe").is_err());
+        assert!(Cli::try_parse_from(["phoswire", "paranoid"]).is_err());
     }
 }
