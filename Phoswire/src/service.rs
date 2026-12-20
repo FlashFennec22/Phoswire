@@ -1310,8 +1310,13 @@ impl Core {
         // outside it: the rule doing its job. Rules without inbound access
         // never let an inbound connection through, whatever the address.
         let for_this: Vec<_> = rules.iter().filter(|r| !inbound || r.inbound).collect();
-        let local_only = !for_this.is_empty()
-            && for_this.iter().all(|r| r.local_only())
+        // While learning, the kernel is held to the local network before it
+        // has a rule, as its rule will hold it (see `wfp::build_policy`).
+        let local_by_default = for_this.is_empty()
+            && !inbound
+            && self.cfg.mode == Mode::Learning
+            && path.eq_ignore_ascii_case(config::SYSTEM_APP);
+        let local_only = (local_by_default || (!for_this.is_empty() && for_this.iter().all(|r| r.local_only())))
             && ev.remote.is_some_and(|addr| !wfp::is_local(addr));
         // A whitelisted program blocked anyway: its file was most likely
         // replaced by a new version, or missing when the filters were made.
