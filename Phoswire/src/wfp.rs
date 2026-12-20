@@ -1030,6 +1030,69 @@ mod tests {
     }
 
     #[test]
+    fn local_only_and_paranoid_mode_together_while_learning() {
+        let rundll = format!(r"{}\System32\rundll32.exe", win::windows_dir());
+        let ps = format!(r"{}\System32\WindowsPowerShell\v1.0\powershell.exe", win::windows_dir());
+        let rundll_id = Cond::App(app_id(&rundll).unwrap());
+        let ps_id = Cond::App(app_id(&ps).unwrap());
+        // Allowed by hand for the local network only.
+        let mut manual_local = rule(&rundll, None, false);
+        manual_local.scope = Some(config::Scope::Local);
+        // Learned, and limited to the local network.
+        let mut learned_local = rule(&ps, None, false);
+        learned_local.source = Source::Learned;
+        learned_local.scope = Some(config::Scope::Local);
+        let has = |s: &FilterSpec, id: &Cond| s.conds.contains(id);
+
+        // Paranoid mode on: the manual rule reaches the local network only,
+        // and everything else of it is stopped by the local-only block,
+        // which comes before the paranoid block. The suspended rule makes
+        // no filters at all; the paranoid block stops that tool everywhere.
+        let cfg = Config {
+            mode: Mode::Learning,
+            paranoid: true,
+            rules: vec![manual_local.clone(), learned_local.clone()],
+            ..Config::default()
+        };
+        let (specs, warnings) = build_policy(&cfg);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        for layer in Layer::OUTBOUND {
+            let in_layer: Vec<_> = specs.iter().filter(|s| s.layer == layer).collect();
+            let permit = in_layer.iter().find(|s| s.weight == W_APP && has(s, &rundll_id)).expect("the manual rule");
+            assert!(permit.permit && !remote_nets(permit).is_empty(), "{}", permit.name);
+            let local_block = in_layer.iter().find(|s| s.weight == W_LOCAL_ONLY && has(s, &rundll_id)).expect("a local-only block");
+            assert!(!local_block.permit && remote_nets(local_block).is_empty(), "{}", local_block.name);
+            let paranoid = in_layer.iter().find(|s| s.weight == W_PARANOID).expect("the paranoid block");
+            assert!(!paranoid.permit && has(paranoid, &rundll_id) && has(paranoid, &ps_id));
+            assert!(paranoid.weight < local_block.weight && local_block.weight < permit.weight);
+            assert!(
+                !in_layer.iter().any(|s| has(s, &ps_id) && s.weight != W_PARANOID),
+                "a suspended rule must make no filters"
+            );
+            // Nothing above the paranoid block lets either tool out unasked:
+            // the only permit naming one is the manual rule's local one.
+            let permits: Vec<_> =
+                in_layer.iter().filter(|s| s.permit && (has(s, &rundll_id) || has(s, &ps_id))).collect();
+            assert_eq!(permits.len(), 1, "{permits:?}");
+        }
+
+        // Paranoid mode off: a learned rule for an abused tool reaches anywhere
+        // by default, and gets no local-only block; one limited by hand does.
+        let mut learned_any = learned_local.clone();
+        learned_any.scope = None;
+        let cfg = Config { mode: Mode::Learning, rules: vec![manual_local, learned_any], ..Config::default() };
+        let (specs, _) = build_policy(&cfg);
+        assert!(!specs.iter().any(|s| s.weight == W_PARANOID));
+        let blocks: Vec<_> =
+            specs.iter().filter(|s| s.weight == W_LOCAL_ONLY && !s.name.starts_with("Phoswire: learning (System")).collect();
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert!(blocks.iter().all(|b| has(b, &rundll_id) && !has(b, &ps_id)));
+        let ps_permits: Vec<_> = specs.iter().filter(|s| s.weight == W_APP && has(s, &ps_id)).collect();
+        assert_eq!(ps_permits.len(), 2);
+        assert!(ps_permits.iter().all(|s| remote_nets(s).is_empty()), "learned with no limit: anywhere");
+    }
+
+    #[test]
     fn the_kernel_stays_local_while_learning_before_it_has_a_rule() {
         let (specs, warnings) = build_policy(&Config { mode: Mode::Learning, ..Config::default() });
         assert!(warnings.is_empty(), "{warnings:?}");
