@@ -43,8 +43,13 @@ const W_LEARN: u8 = 1;
 /// Above learning's catch-all permit, below every rule: in paranoid mode
 /// the abused tools stay blocked while learning, unless allowed by hand.
 const W_PARANOID: u8 = 4;
+/// Above learning's catch-all permit, below every rule: while learning, a
+/// program whitelisted for the local network only is blocked everywhere
+/// else, as the default block does outside learning.
+const W_LOCAL_ONLY: u8 = 5;
 const W_APP: u8 = 8;
 const _: () = assert!(W_LEARN < W_PARANOID && W_PARANOID < W_APP);
+const _: () = assert!(W_LEARN < W_LOCAL_ONLY && W_LOCAL_ONLY + 1 < W_APP);
 const W_ESSENTIAL: u8 = 12;
 const W_LOOPBACK: u8 = 15;
 
@@ -366,6 +371,21 @@ pub fn build_policy(cfg: &Config) -> (Vec<FilterSpec>, Vec<String>) {
                 specs.push(FilterSpec::permit(name.clone(), layer, W_APP, conds_for(layer)));
             }
         }
+        // Learning's catch-all permit would let through what the permit
+        // above leaves out. A rule for the same program that reaches
+        // anywhere still wins: its permit weighs more than this block.
+        // Inbound needs nothing: learning blocks it by default.
+        if cfg.mode == Mode::Learning && rule.local_only() {
+            for layer in Layer::OUTBOUND {
+                specs.push(FilterSpec {
+                    name: format!("{name} (outside the local network)"),
+                    layer,
+                    permit: false,
+                    weight: W_LOCAL_ONLY,
+                    conds: conds.clone(),
+                });
+            }
+        }
     }
 
     if cfg.mode == Mode::Learning {
@@ -373,6 +393,37 @@ pub fn build_policy(cfg: &Config) -> (Vec<FilterSpec>, Vec<String>) {
         // generate are what the learner listens for.
         for layer in Layer::OUTBOUND {
             specs.push(FilterSpec::permit("Phoswire: learning", layer, W_LEARN, vec![]));
+        }
+        // Until learning has made a rule for the kernel, the catch-all would
+        // let its first connections go anywhere. It gets what that rule will
+        // get (see `config::default_scope`), and the allow events of the
+        // permit are what learning makes the rule from.
+        if !cfg.active_rules().any(|r| r.path.eq_ignore_ascii_case(SYSTEM_APP)) {
+            match app_id(SYSTEM_APP) {
+                Ok(id) => {
+                    let system = vec![Cond::App(id)];
+                    let nets = local.get_or_insert_with(local_nets);
+                    for layer in Layer::OUTBOUND {
+                        let v6 = matches!(layer, Layer::ConnectV6);
+                        let mut local_conds = system.clone();
+                        local_conds.extend(nets.iter().filter(|n| n.addr.is_ipv6() == v6).map(|&n| Cond::RemoteNet(n)));
+                        specs.push(FilterSpec::permit(
+                            "Phoswire: learning (System, local network)",
+                            layer,
+                            W_LOCAL_ONLY + 1,
+                            local_conds,
+                        ));
+                        specs.push(FilterSpec {
+                            name: "Phoswire: learning (System, outside the local network)".into(),
+                            layer,
+                            permit: false,
+                            weight: W_LOCAL_ONLY,
+                            conds: system.clone(),
+                        });
+                    }
+                }
+                Err(e) => warnings.push(format!("System is not kept on the local network while learning: {e}")),
+            }
         }
         // In normal mode the default block already stops them.
         if cfg.paranoid {
@@ -940,6 +991,71 @@ mod tests {
     }
 
     #[test]
+    fn local_only_rules_stay_local_while_learning() {
+        let mut anywhere = rule(&svchost(), Some("Dnscache"), false);
+        anywhere.scope = Some(config::Scope::Any);
+        let mut local_app = rule(&svchost(), Some("LanmanWorkstation"), false);
+        local_app.scope = Some(config::Scope::Local);
+        let rules = vec![rule(SYSTEM_APP, None, true), anywhere, local_app];
+        let blocks_of = |mode| {
+            let (specs, warnings) = build_policy(&Config { mode, rules: rules.clone(), ..Config::default() });
+            assert!(warnings.is_empty(), "{warnings:?}");
+            specs.into_iter().filter(|s| s.weight == W_LOCAL_ONLY).collect::<Vec<_>>()
+        };
+
+        // Outside learning the default block already stops the rest.
+        assert!(blocks_of(Mode::Normal).is_empty());
+
+        // Learning: System and the local service are blocked on both outbound
+        // layers, by program (and service) alone, under the rules' permits
+        // and over learning's catch-all; the rule for anywhere gets nothing.
+        let blocks = blocks_of(Mode::Learning);
+        assert_eq!(blocks.len(), 4, "{blocks:?}");
+        let system = Cond::App(app_id(SYSTEM_APP).unwrap());
+        for b in &blocks {
+            assert!(!b.permit && !b.layer.is_inbound(), "{}", b.name);
+            assert!(remote_nets(b).is_empty(), "{}: blocks everywhere, the permit carves out the local network", b.name);
+            assert!(!b.name.contains("Dnscache"), "{}", b.name);
+            if b.name.contains("LanmanWorkstation") {
+                assert!(b.conds.iter().any(|c| matches!(c, Cond::UserSd(_))), "{}: limited to the service", b.name);
+            } else {
+                assert_eq!(b.conds, std::slice::from_ref(&system), "{}", b.name);
+            }
+        }
+        // With a rule for System, the stand-in below is not wanted.
+        assert!(!build_policy(&Config { mode: Mode::Learning, rules: rules.clone(), ..Config::default() })
+            .0
+            .iter()
+            .any(|s| s.name.starts_with("Phoswire: learning (System")));
+    }
+
+    #[test]
+    fn the_kernel_stays_local_while_learning_before_it_has_a_rule() {
+        let (specs, warnings) = build_policy(&Config { mode: Mode::Learning, ..Config::default() });
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let system = Cond::App(app_id(SYSTEM_APP).unwrap());
+        let ours: Vec<_> = specs.iter().filter(|s| s.conds.first() == Some(&system)).collect();
+        assert_eq!(ours.len(), 4, "{ours:?}");
+        for layer in Layer::OUTBOUND {
+            let block = ours.iter().find(|s| s.layer == layer && !s.permit).expect("a block");
+            let permit = ours.iter().find(|s| s.layer == layer && s.permit).expect("a permit");
+            assert_eq!(block.conds, std::slice::from_ref(&system));
+            assert!(W_LEARN < block.weight && block.weight < permit.weight && permit.weight < W_APP);
+            let nets = remote_nets(permit);
+            let v6 = layer == Layer::ConnectV6;
+            assert!(!nets.is_empty() && nets.iter().all(|n| n.addr.is_ipv6() == v6), "{nets:?}");
+            for public in ["1.1.1.1", "2606:4700:4700::1111"] {
+                assert!(!nets.iter().any(|n| n.contains(public.parse().unwrap())), "{nets:?}");
+            }
+        }
+        // A rule for anywhere, added by hand, is respected.
+        let mut anywhere = rule(SYSTEM_APP, None, false);
+        anywhere.scope = Some(config::Scope::Any);
+        let (specs, _) = build_policy(&Config { mode: Mode::Learning, rules: vec![anywhere], ..Config::default() });
+        assert!(specs.iter().all(|s| s.permit || s.conds.first() != Some(&system)));
+    }
+
+    #[test]
     fn paranoid_mode_blocks_abused_tools_while_learning() {
         let ps = format!(r"{}\System32\WindowsPowerShell\v1.0\powershell.exe", win::windows_dir());
         let rundll = format!(r"{}\System32\rundll32.exe", win::windows_dir());
@@ -1004,11 +1120,12 @@ mod tests {
         }
     }
 
-    /// Needs an elevated prompt and a working internet connection:
+    /// Needs an elevated prompt, a working internet connection, and the
+    /// Phoswire service stopped (it owns the sublayer):
     /// `cargo test --lib local_scope -- --ignored --nocapture`.
     /// Whitelists this test binary for the local network only and checks it
     /// can no longer reach a public address, then for anywhere and checks
-    /// it can.
+    /// it can; in normal mode and while learning.
     #[test]
     #[ignore]
     fn local_scope_keeps_a_program_off_the_internet() {
@@ -1016,17 +1133,19 @@ mod tests {
         use std::time::Duration;
         let target: SocketAddr = "1.1.1.1:443".parse().unwrap();
         let reach = || TcpStream::connect_timeout(&target, Duration::from_secs(3)).is_ok();
-        let mut engine = Engine::open().expect("run elevated");
+        let mut engine = Engine::open().expect("run elevated, with the service stopped");
         let me = std::env::current_exe().unwrap().to_string_lossy().into_owned();
-        let policy = |scope| {
+        let policy = |mode, scope| {
             let mut r = rule(&me, None, false);
             r.scope = Some(scope);
-            build_policy(&Config { mode: Mode::Normal, rules: vec![r], ..Config::default() }).0
+            build_policy(&Config { mode, rules: vec![r], ..Config::default() }).0
         };
-        engine.apply(&policy(config::Scope::Local)).unwrap();
-        assert!(!reach(), "a local-only rule should not reach {target}");
-        engine.apply(&policy(config::Scope::Any)).unwrap();
-        assert!(reach(), "a rule for anywhere should reach {target}");
+        for mode in [Mode::Normal, Mode::Learning] {
+            engine.apply(&policy(mode, config::Scope::Local)).unwrap();
+            assert!(!reach(), "{mode}: a local-only rule should not reach {target}");
+            engine.apply(&policy(mode, config::Scope::Any)).unwrap();
+            assert!(reach(), "{mode}: a rule for anywhere should reach {target}");
+        }
     }
 
     /// Needs an elevated prompt, a working internet connection, and the
@@ -1087,7 +1206,7 @@ mod tests {
         let (specs, _) = build_policy(&Config { mode: Mode::Learning, ..Config::default() });
         for layer in Layer::ALL {
             let open = specs.iter().any(|s| s.layer == layer && s.permit && s.conds.is_empty());
-            let blocked = specs.iter().any(|s| s.layer == layer && !s.permit);
+            let blocked = specs.iter().any(|s| s.layer == layer && !s.permit && s.conds.is_empty());
             assert_eq!(open, !layer.is_inbound());
             assert_eq!(blocked, layer.is_inbound());
         }
