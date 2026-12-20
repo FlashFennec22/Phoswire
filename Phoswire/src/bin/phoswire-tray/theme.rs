@@ -236,7 +236,8 @@ pub fn draw_checkbox(cd: &NMCUSTOMDRAW) -> LRESULT {
 }
 
 /// Paints the column titles in the dark theme, where the header style would
-/// write them in black.
+/// write them in black, and leaves the space under the rows blank (see
+/// [`paint_list`]).
 pub unsafe extern "system" fn list_subclass(
     hwnd: HWND,
     msg: u32,
@@ -245,6 +246,9 @@ pub unsafe extern "system" fn list_subclass(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
+    if msg == WM_PAINT {
+        return paint_list(hwnd);
+    }
     if msg == WM_NOTIFY {
         let cd = &*(lp as *const NMCUSTOMDRAW);
         if cd.hdr.code == NM_CUSTOMDRAW && get().dark {
@@ -259,4 +263,92 @@ pub unsafe extern "system" fn list_subclass(
         }
     }
     DefSubclassProc(hwnd, msg, wp, lp)
+}
+
+/// Answers a report-style list view's `WM_PAINT`. The list styles draw
+/// column guides down the empty space under the last row, which read as
+/// stray lines; the list is painted off screen here and that space filled
+/// with the background before it is shown.
+pub unsafe fn paint_list(lv: HWND) -> LRESULT {
+    let mut ps: PAINTSTRUCT = zeroed();
+    let hdc = BeginPaint(lv, &mut ps);
+    let mut client: RECT = zeroed();
+    GetClientRect(lv, &mut client);
+    let (width, height) = (client.right, client.bottom);
+    if width > 0 && height > 0 {
+        // The column titles are a child window, which paints itself.
+        let header = SendMessageW(lv, LVM_GETHEADER, 0, 0) as HWND;
+        let mut header_rect: RECT = zeroed();
+        if !header.is_null() && IsWindowVisible(header) != 0 {
+            GetWindowRect(header, &mut header_rect);
+            MapWindowPoints(null_mut(), lv, &mut header_rect as *mut RECT as *mut POINT, 2);
+            ExcludeClipRect(hdc, header_rect.left, header_rect.top, header_rect.right, header_rect.bottom);
+        }
+
+        let mem = CreateCompatibleDC(hdc);
+        let bitmap = CreateCompatibleBitmap(hdc, width, height);
+        let old_bitmap = SelectObject(mem, bitmap as HGDIOBJ);
+        let paint = ps.rcPaint;
+        IntersectClipRect(mem, paint.left, paint.top, paint.right, paint.bottom);
+        DefSubclassProc(lv, WM_PRINTCLIENT, mem as WPARAM, (PRF_CLIENT | PRF_ERASEBKGND) as LPARAM);
+
+        let empty = RECT { top: rows_bottom(lv).max(header_rect.bottom), ..client };
+        if empty.top < empty.bottom {
+            let mut color = SendMessageW(lv, LVM_GETBKCOLOR, 0, 0) as COLORREF;
+            if color == CLR_NONE as COLORREF {
+                color = GetSysColor(COLOR_WINDOW);
+            }
+            let brush = CreateSolidBrush(color);
+            FillRect(mem, &empty, brush);
+            DeleteObject(brush as HGDIOBJ);
+        }
+
+        BitBlt(
+            hdc,
+            paint.left,
+            paint.top,
+            paint.right - paint.left,
+            paint.bottom - paint.top,
+            mem,
+            paint.left,
+            paint.top,
+            SRCCOPY,
+        );
+        SelectObject(mem, old_bitmap);
+        DeleteObject(bitmap as HGDIOBJ);
+        DeleteDC(mem);
+    }
+    EndPaint(lv, &ps);
+    0
+}
+
+/// Where the rows of a report-style list view end, in client coordinates:
+/// the bottom of its last row, or of its last group when it shows groups.
+unsafe fn rows_bottom(lv: HWND) -> i32 {
+    let mut bottom = 0;
+    if SendMessageW(lv, LVM_ISGROUPVIEWENABLED, 0, 0) != 0 {
+        let count = SendMessageW(lv, LVM_GETGROUPCOUNT, 0, 0).max(0) as usize;
+        for index in 0..count {
+            let mut g: LVGROUP = zeroed();
+            g.cbSize = size_of::<LVGROUP>() as u32;
+            g.mask = LVGF_GROUPID;
+            if SendMessageW(lv, LVM_GETGROUPINFOBYINDEX, index, &mut g as *mut _ as LPARAM) == 0 {
+                continue;
+            }
+            // LVM_GETGROUPRECT reads which part to measure from `top`.
+            let mut rect = RECT { left: 0, top: LVGGR_GROUP as i32, right: 0, bottom: 0 };
+            if SendMessageW(lv, LVM_GETGROUPRECT, g.iGroupId as WPARAM, &mut rect as *mut _ as LPARAM) != 0 {
+                bottom = bottom.max(rect.bottom);
+            }
+        }
+    } else {
+        let count = SendMessageW(lv, LVM_GETITEMCOUNT, 0, 0);
+        if count > 0 {
+            let mut rect = RECT { left: LVIR_BOUNDS as i32, top: 0, right: 0, bottom: 0 };
+            if SendMessageW(lv, LVM_GETITEMRECT, (count - 1) as WPARAM, &mut rect as *mut _ as LPARAM) != 0 {
+                bottom = rect.bottom;
+            }
+        }
+    }
+    bottom
 }

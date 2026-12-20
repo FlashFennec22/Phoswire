@@ -25,7 +25,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     SendMessageW, WM_GETFONT, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NOTIFY,
-    WM_SETREDRAW,
+    WM_PAINT, WM_SETREDRAW,
 };
 
 use crate::theme::{self, Theme};
@@ -417,6 +417,9 @@ unsafe extern "system" fn list_subclass(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
+    if msg == WM_PAINT {
+        return theme::paint_list(hwnd);
+    }
     if msg == WM_NOTIFY {
         // The column headers report to the list view, not the window.
         let cd = &*(lp as *const NMCUSTOMDRAW);
