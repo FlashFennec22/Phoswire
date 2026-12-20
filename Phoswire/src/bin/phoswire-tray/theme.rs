@@ -327,6 +327,10 @@ pub unsafe fn paint_list(lv: HWND) -> LRESULT {
 unsafe fn rows_bottom(lv: HWND) -> i32 {
     let mut bottom = 0;
     if SendMessageW(lv, LVM_ISGROUPVIEWENABLED, 0, 0) != 0 {
+        // A whole group's rectangle runs on past what it shows into the
+        // spacing after it, so each header, and the rows of each open group,
+        // are measured instead.
+        let mut open = Vec::new();
         let count = SendMessageW(lv, LVM_GETGROUPCOUNT, 0, 0).max(0) as usize;
         for index in 0..count {
             let mut g: LVGROUP = zeroed();
@@ -335,10 +339,30 @@ unsafe fn rows_bottom(lv: HWND) -> i32 {
             if SendMessageW(lv, LVM_GETGROUPINFOBYINDEX, index, &mut g as *mut _ as LPARAM) == 0 {
                 continue;
             }
+            let id = g.iGroupId;
             // LVM_GETGROUPRECT reads which part to measure from `top`.
-            let mut rect = RECT { left: 0, top: LVGGR_GROUP as i32, right: 0, bottom: 0 };
-            if SendMessageW(lv, LVM_GETGROUPRECT, g.iGroupId as WPARAM, &mut rect as *mut _ as LPARAM) != 0 {
+            let mut rect = RECT { left: 0, top: LVGGR_HEADER as i32, right: 0, bottom: 0 };
+            if SendMessageW(lv, LVM_GETGROUPRECT, id as WPARAM, &mut rect as *mut _ as LPARAM) != 0 {
                 bottom = bottom.max(rect.bottom);
+            }
+            let state = SendMessageW(lv, LVM_GETGROUPSTATE, id as WPARAM, LVGS_COLLAPSED as LPARAM) as u32;
+            if state & LVGS_COLLAPSED == 0 {
+                open.push(id);
+            }
+        }
+        if !open.is_empty() {
+            let items = SendMessageW(lv, LVM_GETITEMCOUNT, 0, 0).max(0);
+            for index in 0..items {
+                let mut item: LVITEMW = zeroed();
+                item.mask = LVIF_GROUPID;
+                item.iItem = index as i32;
+                if SendMessageW(lv, LVM_GETITEMW, 0, &mut item as *mut _ as LPARAM) == 0 || !open.contains(&item.iGroupId) {
+                    continue;
+                }
+                let mut rect = RECT { left: LVIR_BOUNDS as i32, top: 0, right: 0, bottom: 0 };
+                if SendMessageW(lv, LVM_GETITEMRECT, index as WPARAM, &mut rect as *mut _ as LPARAM) != 0 {
+                    bottom = bottom.max(rect.bottom);
+                }
             }
         }
     } else {
