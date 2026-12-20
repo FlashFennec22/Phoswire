@@ -464,6 +464,12 @@ fn row_texts(rule: &Rule) -> [String; 5] {
     if !win::path_protected(&rule.path) {
         notes.push("unprotected path");
     }
+    if rule.local_only() {
+        notes.push("local network only");
+    }
+    if config::abused_tool(&rule.path) {
+        notes.push("often abused");
+    }
     [display_name(rule), rule.path.clone(), source.into(), age(rule.added), notes.join(", ")]
 }
 
@@ -546,10 +552,37 @@ fn add_programs() {
         }
     }
 
+    // Learning mode never whitelists these; adding one by hand is allowed,
+    // but should be a decision.
+    let abused: Vec<&String> = paths.iter().filter(|p| config::abused_tool(p)).collect();
+    if !abused.is_empty() {
+        let list: Vec<&str> = abused.iter().map(|p| p.as_str()).collect();
+        let question = format!(
+            "{}\n\n{} with Windows and {} among the tools attackers use most to download and run code. \
+             Whitelisting {} lets anything that runs {} connect as well.\n\nWhitelist {} anyway?",
+            list.join("\n"),
+            if list.len() == 1 { "This program comes" } else { "These programs come" },
+            if list.len() == 1 { "is" } else { "are" },
+            if list.len() == 1 { "it" } else { "them" },
+            if list.len() == 1 { "it" } else { "them" },
+            if list.len() == 1 { "it" } else { "them" },
+        );
+        if !ask(hwnd, &question) {
+            paths.retain(|p| !config::abused_tool(p));
+        }
+    }
+
     let mut done = Vec::new();
     unsafe { SetCursor(LoadCursorW(null_mut(), IDC_WAIT)) };
     for path in paths {
-        let req = Request::Allow { path: path.clone(), service: None, inbound: false, outbound_only: false, exact: false };
+        let req = Request::Allow {
+            path: path.clone(),
+            service: None,
+            inbound: false,
+            outbound_only: false,
+            exact: false,
+            scope: None,
+        };
         match change(&req) {
             Ok(message) => done.push(message),
             Err(e) => failed.push(format!("{path}: {e}")),

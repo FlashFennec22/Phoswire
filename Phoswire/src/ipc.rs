@@ -29,7 +29,7 @@ use windows_sys::Win32::System::Pipes::{
 use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject, INFINITE};
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
-use crate::config::{BlocklistInfo, Mode, Rule};
+use crate::config::{BlocklistInfo, Mode, Rule, Scope};
 use crate::conns::AppConnections;
 use crate::win::{handle_owner_trusted, last_error, process_path, sddl_to_sd, wide};
 
@@ -70,6 +70,11 @@ pub enum Request {
         /// Trust only this version of a program in a versioned folder.
         #[serde(default)]
         exact: bool,
+        /// Limit the rule to the local network, or lift the limit. Left
+        /// out, a new rule gets the program's default and an existing one
+        /// keeps what it has.
+        #[serde(default)]
+        scope: Option<Scope>,
     },
     Remove { path: String, service: Option<String> },
     RemoveIndex { index: usize },
@@ -138,6 +143,10 @@ pub struct Status {
     /// Shared-host connections seen while learning that could not be tied to
     /// a service and therefore were not whitelisted.
     pub unresolved: Vec<String>,
+    /// Built-in tools attackers often use, seen connecting while learning
+    /// and deliberately not whitelisted (see [`crate::config::abused_tool`]).
+    #[serde(default)]
+    pub held: Vec<String>,
     #[serde(default)]
     pub counters: Counters,
 }
@@ -183,6 +192,10 @@ pub struct Blocked {
     pub count: u64,
     /// Unix seconds.
     pub last: u64,
+    /// The program is whitelisted, but only for the local network, and
+    /// this address is outside it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
