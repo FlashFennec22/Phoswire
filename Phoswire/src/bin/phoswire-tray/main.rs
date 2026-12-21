@@ -8,7 +8,8 @@
 //! (`manage`) and the IP blocklists (`blocklists`) happens in separate
 //! windows that run with administrator rights, started from the tray menu
 //! through UAC. Starting and stopping the
-//! service and switching learning and paranoid mode on and off (`control`) likewise run in
+//! service and switching learning mode, paranoid mode and services acting as
+//! a user on and off (`control`) likewise run in
 //! a short-lived elevated copy of this program.
 //!
 //!   phoswire-tray            open the window (or bring it up if running)
@@ -18,7 +19,8 @@
 //!   phoswire-tray --blocklists
 //!                            open the blocklists window (asks for
 //!                            administrator rights)
-//!   phoswire-tray --control start|stop|learning-on|learning-off|paranoid-on|paranoid-off
+//!   phoswire-tray --control start|stop|learning-on|learning-off|paranoid-on|paranoid-off|
+//!                          user-services-on|user-services-off
 //!                            do that one thing (asks for administrator
 //!                            rights)
 //!   phoswire-tray --preview  without the service: every program with a
@@ -96,6 +98,7 @@ const IDM_LEARNING: usize = 6;
 const IDM_HITS: usize = 7;
 const IDM_BLOCKLISTS: usize = 8;
 const IDM_PARANOID: usize = 9;
+const IDM_USER_SERVICES: usize = 10;
 
 /// How often the list is refreshed while the window is open, and the tray
 /// tooltip while it is not.
@@ -110,7 +113,7 @@ const HITS_POLL: Duration = Duration::from_secs(5);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 enum Snapshot {
-    Ok { mode: Mode, paranoid: bool, apps: Vec<AppConnections> },
+    Ok { mode: Mode, paranoid: bool, user_services: bool, apps: Vec<AppConnections> },
     /// The service is installed but not running.
     Stopped,
     Err(String),
@@ -122,6 +125,9 @@ struct Shared {
     latest: Mutex<Option<Snapshot>>,
     /// The newest list of blocklist hits, until the window takes it.
     hits: Mutex<Option<Vec<BlocklistHit>>>,
+    /// Paranoid mode's default has blocked a Windows service acting as a
+    /// signed-in user, as Windows Update does.
+    user_services_blocked: AtomicBool,
     /// Look at the connections on the next wake-up, whenever the last look was.
     refresh: AtomicBool,
     worker: OnceLock<Thread>,
@@ -144,6 +150,16 @@ struct App {
     alerts: alerts::Tracker,
     /// The last list of blocklist hits, for the details box.
     hits: Vec<BlocklistHit>,
+    /// The user has been told that such services are blocked.
+    user_services_told: bool,
+    /// What the last notification was about, for when it is clicked.
+    notified: Notice,
+}
+
+#[derive(Clone, Copy)]
+enum Notice {
+    Hits,
+    UserServices,
 }
 
 thread_local! {
@@ -264,6 +280,7 @@ fn main() {
             visible: AtomicBool::new(!hidden),
             latest: Mutex::new(None),
             hits: Mutex::new(None),
+            user_services_blocked: AtomicBool::new(false),
             refresh: AtomicBool::new(false),
             worker: OnceLock::new(),
         });
@@ -283,6 +300,8 @@ fn main() {
             icon: small_icon,
             alerts: alerts::Tracker::default(),
             hits: Vec::new(),
+            user_services_told: false,
+            notified: Notice::Hits,
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
         with_app(|a| {
@@ -305,6 +324,7 @@ fn main() {
                 if s.refresh.swap(false, Ordering::Relaxed) || due {
                     let snapshot = fetch(preview);
                     *s.latest.lock().unwrap() = Some(snapshot);
+                    s.user_services_blocked.store(user_services_blocked(preview), Ordering::Relaxed);
                     PostMessageW(hwnd_value as HWND, WM_SNAPSHOT, 0, 0);
                     looked = Some(Instant::now());
                 }
@@ -335,10 +355,12 @@ fn main() {
 /// connection table alone.
 fn fetch(preview: bool) -> Snapshot {
     if preview {
-        return Snapshot::Ok { mode: Mode::Normal, paranoid: false, apps: preview_apps() };
+        return Snapshot::Ok { mode: Mode::Normal, paranoid: false, user_services: true, apps: preview_apps() };
     }
     match ipc::view_request(&Request::Connections) {
-        Ok(Reply::Connections { mode, paranoid, apps }) => Snapshot::Ok { mode, paranoid, apps },
+        Ok(Reply::Connections { mode, paranoid, user_services, apps }) => {
+            Snapshot::Ok { mode, paranoid, user_services, apps }
+        }
         Ok(Reply::Error { message }) => Snapshot::Err(message),
         Ok(_) => Snapshot::Err("unexpected answer from the service".into()),
         Err(_) if service::running() == Some(false) => Snapshot::Stopped,
@@ -356,6 +378,16 @@ fn fetch_hits(preview: bool) -> Option<Vec<BlocklistHit>> {
         Ok(Reply::BlocklistHits { hits }) => Some(hits),
         _ => None,
     }
+}
+
+/// Whether a Windows service acting as a signed-in user has been blocked
+/// by paranoid mode's default. Not when the user chose to block them.
+fn user_services_blocked(preview: bool) -> bool {
+    !preview
+        && matches!(
+            ipc::view_request(&Request::Blocked),
+            Ok(Reply::Blocked { entries, user_services_held: true }) if entries.iter().any(|b| b.as_user && !b.inbound)
+        )
 }
 
 /// Treats every program that has a connection as if it were whitelisted.
@@ -488,6 +520,17 @@ impl App {
             self.snapshot = Some(s);
             self.render();
         }
+        // Said once, and again only if it was put right in between.
+        let blocked = self.shared.user_services_blocked.load(Ordering::Relaxed);
+        if blocked && !self.user_services_told {
+            self.notified = Notice::UserServices;
+            self.notify(
+                "Phoswire may be blocking Windows Update",
+                "A Windows service acting on your behalf was blocked by paranoid mode. Windows Update and Microsoft \
+                 account sign-in work this way. Click for details.",
+            );
+        }
+        self.user_services_told = blocked;
     }
 
     fn render(&mut self) {
@@ -550,6 +593,11 @@ impl App {
         matches!(self.snapshot, Some(Snapshot::Ok { paranoid: true, .. }))
     }
 
+    /// Whether the service last said services acting as a user may connect.
+    fn user_services(&self) -> bool {
+        matches!(self.snapshot, Some(Snapshot::Ok { user_services: true, .. }))
+    }
+
     /// Looks at the service again now, after it was started, stopped or
     /// switched from the menu.
     fn refresh_now(&self) {
@@ -565,6 +613,7 @@ impl App {
         let Some(hits) = self.shared.hits.lock().unwrap().take() else { return };
         if let Some(alert) = self.alerts.update(&hits) {
             let (title, body) = alerts::text(&alert);
+            self.notified = Notice::Hits;
             self.notify(&title, &body);
         }
         self.hits = hits;
@@ -579,6 +628,24 @@ impl App {
         copy_text(&mut data.szInfoTitle, title);
         copy_text(&mut data.szInfo, body);
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+    }
+
+    /// The notification was clicked: details of whatever it was about.
+    fn show_notified(&self) {
+        match self.notified {
+            Notice::Hits => self.show_hits(),
+            Notice::UserServices => {
+                let text = wide(
+                    "Some Windows services, such as Windows Update, BITS and Microsoft account sign-in, connect with \
+                     your identity instead of their own. Phoswire then cannot tell which service it is, and whitelisting \
+                     the service or using learning mode does not help.\n\n\
+                     Paranoid mode blocks these connections, because any program can use BITS to download files.\n\n\
+                     To let Windows Update work, tick \u{201c}Windows services acting as you\u{201d} in the tray menu. To \
+                     keep them blocked without this notification, run `phoswire user-services off` in an elevated terminal.",
+                );
+                unsafe { MessageBoxW(self.hwnd, text.as_ptr(), w!("Phoswire"), MB_OK | MB_ICONWARNING) };
+            }
+        }
     }
 
     /// The details box: which programs tried which listed addresses.
@@ -637,6 +704,7 @@ fn tray_menu(hwnd: HWND) {
     let running = service::running();
     let learning = with_app(|a| a.learning()).unwrap_or(false);
     let paranoid = with_app(|a| a.paranoid()).unwrap_or(false);
+    let user_services = with_app(|a| a.user_services()).unwrap_or(false);
     let enabled = |on: bool| if on { MF_ENABLED } else { MF_GRAYED };
     unsafe {
         let menu = CreatePopupMenu();
@@ -658,6 +726,12 @@ fn tray_menu(hwnd: HWND) {
             MF_STRING | enabled(running == Some(true)) | if paranoid { MF_CHECKED } else { MF_UNCHECKED },
             IDM_PARANOID,
             w!("&Paranoid mode"),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING | enabled(running == Some(true)) | if user_services { MF_CHECKED } else { MF_UNCHECKED },
+            IDM_USER_SERVICES,
+            w!("&Windows services acting as you"),
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("E&xit tray icon"));
@@ -682,7 +756,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(hwnd),
                 NIN_BALLOONUSERCLICK => {
-                    with_app(|a| a.show_hits());
+                    with_app(|a| a.show_notified());
                 }
                 _ => {}
             }
@@ -728,6 +802,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let action = match with_app(|a| a.paranoid()) {
                         Some(true) => control::Action::ParanoidOff,
                         _ => control::Action::ParanoidOn,
+                    };
+                    control::launch(hwnd, action, WM_CONTROL_DONE);
+                }
+                IDM_USER_SERVICES => {
+                    let action = match with_app(|a| a.user_services()) {
+                        Some(true) => control::Action::UserServicesOff,
+                        _ => control::Action::UserServicesOn,
                     };
                     control::launch(hwnd, action, WM_CONTROL_DONE);
                 }

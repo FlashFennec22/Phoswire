@@ -490,6 +490,8 @@ impl Core {
                     unresolved: self.unresolved.clone(),
                     held: self.held.clone(),
                     paranoid: self.cfg.paranoid,
+                    user_services: Some(self.cfg.user_services_allowed()),
+                    user_services_held: self.cfg.user_services_held(),
                     suspended: self.cfg.rules.iter().filter(|r| self.cfg.suspends(r)).count(),
                     counters: self.counters.clone(),
                 }))
@@ -600,10 +602,11 @@ impl Core {
             }
             Request::List => Ok(Reply::Rules { rules: self.cfg.rules.clone(), paranoid: self.cfg.paranoid }),
             Request::SetParanoid { on } => self.set_paranoid(on),
+            Request::SetUserServices { on } => self.set_user_services(on),
             Request::Blocked => {
                 let mut entries: Vec<Blocked> = self.blocked.values().cloned().collect();
                 entries.sort_by_key(|b| std::cmp::Reverse(b.last));
-                Ok(Reply::Blocked { entries })
+                Ok(Reply::Blocked { entries, user_services_held: self.cfg.user_services_held() })
             }
             Request::ClearBlocked => {
                 self.blocked.clear();
@@ -612,7 +615,12 @@ impl Core {
             // Normally answered by `answer` without the lock; kept for completeness.
             Request::Connections => {
                 let rules: Vec<_> = self.cfg.active_rules().cloned().collect();
-                Ok(Reply::Connections { mode: self.cfg.mode, paranoid: self.cfg.paranoid, apps: conns::collect(&rules) })
+                Ok(Reply::Connections {
+                    mode: self.cfg.mode,
+                    paranoid: self.cfg.paranoid,
+                    user_services: self.cfg.user_services_allowed(),
+                    apps: conns::collect(&rules),
+                })
             }
             Request::BlocklistAdd { name, path: Some(path), url: None } => self.add_blocklist(name, path),
             Request::BlocklistAdd { path: Some(_), url: Some(_), .. } => Err("give a file or --url, not both".into()),
@@ -932,6 +940,37 @@ impl Core {
                 affected.join("\n  ")
             ));
         }
+        if on && !self.cfg.user_services_allowed() {
+            message.push_str(
+                "\nWarning: Windows services can no longer connect while acting as a signed-in user, so Windows \
+                 Update and Microsoft account sign-in may fail. `phoswire user-services on` allows it; it also \
+                 lets any program download through BITS, as `bitsadmin` does.",
+            );
+        }
+        Ok(Reply::Done { message })
+    }
+
+    /// Allows or blocks services acting as a signed-in user, or goes back to
+    /// the default (see `Config::user_services_allowed`).
+    fn set_user_services(&mut self, on: Option<bool>) -> Result<Reply, String> {
+        let mut new = self.cfg.clone();
+        new.user_services = on;
+        self.commit(new)?;
+        let allowed = self.cfg.user_services_allowed();
+        let state = format!(
+            "Windows services acting as a signed-in user: {}{}",
+            if allowed { "allowed" } else { "blocked" },
+            if on.is_none() { " (default)" } else { "" }
+        );
+        log(&state);
+        let message = if allowed {
+            format!(
+                "{state}\nsvchost.exe may connect to TCP ports 80 and 443 on a user's behalf, as Windows Update, \
+                 BITS and Microsoft account sign-in do."
+            )
+        } else {
+            format!("{state}\nWindows Update and Microsoft account sign-in may fail, even if their services are whitelisted.")
+        };
         Ok(Reply::Done { message })
     }
 
@@ -1301,8 +1340,12 @@ impl Core {
     }
 
     fn record_block(&mut self, ev: &NetEvent, path: String, inbound: bool) {
-        let services = if win::is_svchost(&path) { self.services_for(ev) } else { Vec::new() };
-        let rules: Vec<&config::Rule> = match services.is_empty() {
+        let svchost = win::is_svchost(&path);
+        // Acting as a user hides the service from the filters, so a rule for
+        // the service is not one that should have let this through.
+        let as_user = svchost && ev.as_user;
+        let services = if svchost { self.services_for(ev) } else { Vec::new() };
+        let rules: Vec<&config::Rule> = match services.is_empty() || as_user {
             true => self.cfg.covering(&path, None).collect(),
             false => services.iter().flat_map(|s| self.cfg.covering(&path, Some(s.as_str()))).collect(),
         };
@@ -1331,13 +1374,10 @@ impl Core {
             Some(addr) => format!("{addr}:{}", ev.remote_port),
             None => "?".into(),
         };
-        let key = format!("{}|{inbound}", subject.to_ascii_lowercase());
+        let key = format!("{}|{inbound}|{as_user}", subject.to_ascii_lowercase());
         let now = config::now();
         if let Some(entry) = self.blocked.get_mut(&key) {
-            entry.count += 1;
-            entry.last = now;
-            entry.remote = remote;
-            entry.protocol = ev.protocol;
+            entry.seen(remote, ev.protocol, now);
             entry.local_only = local_only;
             return;
         }
@@ -1348,7 +1388,17 @@ impl Core {
         }
         self.blocked.insert(
             key,
-            Blocked { path: subject, inbound, protocol: ev.protocol, remote, count: 1, last: now, local_only },
+            Blocked {
+                path: subject,
+                inbound,
+                protocol: ev.protocol,
+                remotes: vec![remote.clone()],
+                remote,
+                count: 1,
+                last: now,
+                local_only,
+                as_user,
+            },
         );
     }
 }
@@ -1467,12 +1517,12 @@ fn answer(core: &Mutex<Core>, req: Request) -> Reply {
             }
         }
         Request::Connections => {
-            let (mode, paranoid, rules) = {
+            let (mode, paranoid, user_services, rules) = {
                 let core = core.lock().unwrap();
                 let rules: Vec<_> = core.cfg.active_rules().cloned().collect();
-                (core.cfg.mode, core.cfg.paranoid, rules)
+                (core.cfg.mode, core.cfg.paranoid, core.cfg.user_services_allowed(), rules)
             };
-            Reply::Connections { mode, paranoid, apps: conns::collect(&rules) }
+            Reply::Connections { mode, paranoid, user_services, apps: conns::collect(&rules) }
         }
         req => core.lock().unwrap().handle(req),
     }

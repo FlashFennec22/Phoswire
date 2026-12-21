@@ -28,6 +28,21 @@ Paranoid mode, off by default, keeps these tools off the network unless you allo
 
 Some software uses these tools quietly to update itself or fetch something, and stops working in paranoid mode until the tool is allowed; `phoswire blocked` shows what was stopped. Copies of these tools elsewhere in the Windows folder (`WinSxS`) are not blocked while learning, although learning still leaves them out.
 
+## Will it block Windows Update?
+
+Not once learning mode has seen it run. Its services (`wuauserv`, `UsoSvc`, `DoSvc`) need to be on the whitelist like any other, which learning takes care of if Windows checks for updates while it is on. But that alone is not enough: Windows Update, BITS (background downloads), Microsoft account sign-in and some other Windows services make part of their connections with the identity of the signed-in user. Windows then tells Phoswire only that `svchost.exe` is connecting as that user, not which service it is, so a whitelist rule for the service does not match and learning mode cannot fix it.
+
+Phoswire therefore lets `svchost.exe` connect to TCP ports 80 and 443 while it acts as a signed-in user. **This is broader than Windows Update, and it is a real loosening:**
+
+- It covers every Windows service that acts as a user. That includes BITS, which downloads (and uploads) files for any program that asks, whether or not that program is whitelisted.
+- Malware running as you could start `svchost.exe` itself and connect through it.
+
+Blocklists still apply to these connections. To switch it off or on, use `phoswire user-services off` or `on`, or *Windows services acting as you* in the tray menu. `phoswire user-services default` goes back to the default: on, except in paranoid mode.
+
+**Paranoid mode blocks these connections by default,** because BITS would be a way round its block on `bitsadmin`. Windows Update may then fail, sometimes while still saying that you are up to date. The tray shows a notification when this happens, and `phoswire user-services on` allows them in paranoid mode too. While learning mode is on, all outbound connections by `svchost.exe` are open either way.
+
+`phoswire blocked` marks connections of this kind `acting as a signed-in user`.
+
 ## Is it very heavy on system resources?
 
 Phoswire barely exists from a system resources perspective, taking up just over 2 MB of RAM on a typical system.
@@ -53,6 +68,7 @@ The same menu can also start and stop the firewall and switch learning mode, eac
 - *Start Phoswire* and *Stop Phoswire* start and stop the service, like `phoswire start` and `phoswire stop`. While it is stopped, only Windows Firewall applies.
 - *Learning mode* is checked while learning is on. Clicking it switches learning on, or back to normal mode. Unlike `phoswire mode learning --hours N`, learning switched on here has no end time, so remember to switch it off.
 - *Paranoid mode* is checked while paranoid mode is on (see *What does paranoid mode do?*). Clicking it switches paranoid mode on or off.
+- *Windows services acting as you* is checked while those connections are allowed (see *Will it block Windows Update?*).
 
 ## How do I use it?
 
@@ -98,9 +114,10 @@ Things worth knowing before relying on it:
 - **Updated programs are picked up within a minute.** Rules are checked against the disk every 60 seconds, and within about 10 seconds when a whitelisted program is blocked. A rule whose file is briefly missing during an update keeps its filter rather than being dropped.
 - **Learning mode trusts all outbound connections and permanently whitelists programs making them**, including anything unwanted that is already running. Use it briefly, on a machine you believe is clean: `phoswire mode learning --hours 8` switches back to normal by itself. Learning switched on by the installer ends after 24 hours; from then on anything not yet whitelisted is blocked, and `phoswire blocked` shows what to allow. `phoswire list` and the whitelist window mark rules for built-in tools attackers often use `often abused`; paranoid mode keeps those tools off the network (see *What does paranoid mode do?*).
 - **`System`, the Windows kernel, may only reach the local network.** Its traffic is file sharing and name broadcasts (SMB, NetBIOS). Any program, even one without administrator rights, can make the kernel connect to an address of its choosing by opening a `\\host\share` path, and Windows then offers your password hash to whoever answers. So a rule for `System` (learned or added) allows only private addresses (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local addresses, broadcast, multicast, IPv6 unique-local addresses, and the networks the computer is itself connected to. Those connected networks are rechecked every minute. This applies to existing rules too, and in learning mode as well: there, `System` is kept on the local network even before learning has made its rule. `phoswire list` marks such rules `local network only`, and `phoswire blocked` marks connections stopped by the limit `outside the local network`. If you do reach file shares across the internet (Azure Files, or a VPN whose addresses fall outside these ranges), lift the limit with `phoswire allow System --anywhere`, and put it back with `--local`. `--local` works on any rule.
+- **Windows services acting as a signed-in user may use TCP ports 80 and 443,** except in paranoid mode. This keeps Windows Update working, but it also covers BITS and any other service that does the same (see *Will it block Windows Update?*).
 - **Local connections are always allowed.** A program that is not whitelisted can still talk to a whitelisted one on the same machine, so a whitelisted local proxy or VPN client lets everything through.
 - **Name lookups are always allowed** through the Windows DNS Client, for every program. Data can be smuggled out inside DNS queries.
-- **Anyone signed in at the computer can read the whitelist, the connections of whitelisted apps and the connections stopped by a blocklist** (which program tried which address) through the tray's read-only pipe. That includes other users of the same machine. They cannot change anything through it, and cannot see where blocklists come from.
+- **Anyone signed in at the computer can read the whitelist, the connections of whitelisted apps, and the connections Phoswire or a blocklist stopped** (which program tried which address) through the tray's read-only pipe. That includes other users of the same machine. They cannot change anything through it, and cannot see where blocklists come from.
 - **Virtual machines and WSL 2 are probably not covered.** Their traffic does not pass through the part of Windows that Phoswire filters. This has not been tested.
 
 ## Files

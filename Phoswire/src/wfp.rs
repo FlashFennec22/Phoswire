@@ -47,9 +47,13 @@ const W_PARANOID: u8 = 4;
 /// program whitelisted for the local network only is blocked everywhere
 /// else, as the default block does outside learning.
 const W_LOCAL_ONLY: u8 = 5;
+/// Services acting as a signed-in user. Its own weight only so that it can
+/// be told from the rules.
+const W_USER_SERVICES: u8 = 7;
 const W_APP: u8 = 8;
 const _: () = assert!(W_LEARN < W_PARANOID && W_PARANOID < W_APP);
 const _: () = assert!(W_LEARN < W_LOCAL_ONLY && W_LOCAL_ONLY + 1 < W_APP);
+const _: () = assert!(W_LOCAL_ONLY + 1 < W_USER_SERVICES && W_USER_SERVICES < W_APP);
 const W_ESSENTIAL: u8 = 12;
 const W_LOOPBACK: u8 = 15;
 
@@ -315,6 +319,33 @@ pub fn build_policy(cfg: &Config) -> (Vec<FilterSpec>, Vec<String>) {
         specs.push(FilterSpec::permit("Phoswire: IPv6 neighbour discovery", layer, W_ESSENTIAL, conds));
     }
 
+    // Windows Update, BITS, account sign-in: services that take on the
+    // user's identity, which no rule for the service matches (see
+    // `Config::user_services_allowed`).
+    if cfg.user_services_allowed() {
+        match (svchost.clone(), win::signed_in_user_sd()) {
+            (Ok(app), Ok(sd)) => {
+                for layer in Layer::OUTBOUND {
+                    specs.push(FilterSpec::permit(
+                        "Phoswire: Windows services acting as a signed-in user",
+                        layer,
+                        W_USER_SERVICES,
+                        vec![
+                            Cond::App(app.clone()),
+                            Cond::UserSd(sd.clone()),
+                            Cond::Protocol(IPPROTO_TCP),
+                            Cond::RemotePort(80),
+                            Cond::RemotePort(443),
+                        ],
+                    ));
+                }
+            }
+            (Err(e), _) | (_, Err(e)) => warnings.push(format!(
+                "Windows services acting as a signed-in user are not allowed, so Windows Update may fail: {e}"
+            )),
+        }
+    }
+
     // Name resolution, scoped to the DNS Client service only.
     match (svchost, win::service_sd("Dnscache")) {
         (Ok(app), Ok(sd)) => {
@@ -473,6 +504,9 @@ pub struct NetEvent {
     pub loopback: bool,
     /// NT device path of the executable, when WFP knows it.
     pub app: Option<String>,
+    /// The connection was made with the identity of a person's account
+    /// rather than a service's.
+    pub as_user: bool,
     pub protocol: u8,
     pub v6: bool,
     pub local_port: u16,
@@ -517,6 +551,8 @@ unsafe extern "system" fn on_net_event(context: *mut core::ffi::c_void, event: *
         layer_id,
         loopback,
         app,
+        as_user: has(FWPM_NET_EVENT_FLAG_USER_ID_SET)
+            && win::sid_to_string(h.userId.cast()).is_some_and(|s| win::is_user_sid(&s)),
         protocol: if has(FWPM_NET_EVENT_FLAG_IP_PROTOCOL_SET) { h.ipProtocol } else { 0 },
         v6,
         local_port: if has(FWPM_NET_EVENT_FLAG_LOCAL_PORT_SET) { h.localPort } else { 0 },
@@ -1262,6 +1298,29 @@ mod tests {
             // The block must be the lowest-weight filter in its layer.
             assert!(specs.iter().filter(|s| s.layer == layer && s.permit).all(|s| s.weight > blocks[0].weight));
         }
+    }
+
+    #[test]
+    fn services_acting_as_a_user_get_web_access_unless_paranoid_or_switched_off() {
+        let permits = |mode, paranoid, user_services| {
+            let (specs, warnings) = build_policy(&Config { mode, paranoid, user_services, ..Config::default() });
+            assert!(warnings.is_empty(), "{warnings:?}");
+            specs.into_iter().filter(|s| s.weight == W_USER_SERVICES).collect::<Vec<_>>()
+        };
+        let on = permits(Mode::Normal, false, None);
+        assert_eq!(on.iter().map(|s| s.layer).collect::<Vec<_>>(), Layer::OUTBOUND);
+        let want = [
+            Cond::App(app_id(&svchost()).unwrap()),
+            Cond::UserSd(win::signed_in_user_sd().unwrap()),
+            Cond::Protocol(IPPROTO_TCP),
+            Cond::RemotePort(80),
+            Cond::RemotePort(443),
+        ];
+        assert!(on.iter().all(|s| s.permit && s.conds == want));
+        assert!(permits(Mode::Normal, true, None).is_empty(), "paranoid mode leaves it out");
+        assert_eq!(permits(Mode::Normal, true, Some(true)), on, "unless asked for");
+        assert!(permits(Mode::Normal, false, Some(false)).is_empty());
+        assert!(permits(Mode::Disabled, false, Some(true)).is_empty());
     }
 
     #[test]

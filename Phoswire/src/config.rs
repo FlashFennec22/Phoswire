@@ -415,6 +415,11 @@ pub struct Config {
     /// made for them before are suspended ([`suspended`]), not deleted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paranoid: bool,
+    /// Whether Windows services may connect while acting as a signed-in
+    /// user (see [`Config::user_services_allowed`]). Unset: yes, except in
+    /// paranoid mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_services: Option<bool>,
 }
 
 /// An imported IP blocklist.
@@ -461,6 +466,7 @@ impl Default for Config {
             rules: Vec::new(),
             blocklists: Vec::new(),
             paranoid: false,
+            user_services: None,
         }
     }
 }
@@ -558,6 +564,28 @@ impl Config {
                 is_pattern(&r.path) && path_matches(&r.path, path) && r.same_subject(&r.path, service)
             })
         })
+    }
+
+    /// Whether `svchost.exe` may make web connections (TCP 80 and 443) while
+    /// acting as a signed-in user.
+    ///
+    /// Services such as Windows Update, BITS and Microsoft account sign-in
+    /// take on the user's identity for some of their requests. All Windows
+    /// then shows a filter is `svchost.exe` and the user, not the service,
+    /// so a rule for the service does not match and the request is blocked
+    /// however often the service is learned. The permit cannot be limited to
+    /// one service for the same reason: BITS makes downloads for any program
+    /// that asks, `bitsadmin` included, which is why paranoid mode leaves it
+    /// out unless told otherwise.
+    pub fn user_services_allowed(&self) -> bool {
+        self.user_services.unwrap_or(!self.paranoid)
+    }
+
+    /// True when paranoid mode's default, not a choice made by hand, keeps
+    /// such connections blocked: the case worth pointing out, because
+    /// Windows Update fails without saying why.
+    pub fn user_services_held(&self) -> bool {
+        self.mode == Mode::Normal && self.user_services.is_none() && !self.user_services_allowed()
     }
 
     /// True when paranoid mode holds `rule` out of force (see [`suspended`]).
@@ -662,6 +690,22 @@ pub fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_services_follow_paranoid_mode_unless_chosen() {
+        // As saved before the setting existed.
+        let mut cfg: Config = serde_json::from_str(r#"{"mode":"normal","rules":[]}"#).unwrap();
+        assert!(cfg.user_services_allowed() && !cfg.user_services_held());
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("user_services"));
+        cfg.paranoid = true;
+        assert!(!cfg.user_services_allowed() && cfg.user_services_held());
+        // Chosen by hand: paranoid mode does not change it, nor is it news.
+        cfg.user_services = Some(false);
+        assert!(!cfg.user_services_allowed() && !cfg.user_services_held());
+        cfg.user_services = Some(true);
+        let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(back.user_services_allowed() && !back.user_services_held());
+    }
 
     #[test]
     fn rules_match_whatever_the_case_of_any_letter() {

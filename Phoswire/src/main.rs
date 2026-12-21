@@ -94,11 +94,33 @@ enum Command {
         #[arg(value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
         on: bool,
     },
+    /// Windows services acting as a signed-in user, `on`, `off` or `default`:
+    /// lets svchost.exe reach TCP ports 80 and 443 on a user's behalf, as
+    /// Windows Update, BITS and Microsoft account sign-in do. By default on,
+    /// and off in paranoid mode.
+    UserServices { setting: Setting },
     /// Run the firewall in this console instead of as a service (elevated; for testing)
     Run,
     /// Service entry point, used by the service control manager
     #[command(hide = true)]
     Service,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum Setting {
+    On,
+    Off,
+    Default,
+}
+
+impl Setting {
+    fn choice(self) -> Option<bool> {
+        match self {
+            Setting::On => Some(true),
+            Setting::Off => Some(false),
+            Setting::Default => None,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -162,6 +184,7 @@ fn run(command: Command) -> Result<(), String> {
         Command::Status => Request::Status,
         Command::Mode { mode, hours } => Request::SetMode { mode, hours },
         Command::Paranoid { on } => Request::SetParanoid { on },
+        Command::UserServices { setting } => Request::SetUserServices { on: setting.choice() },
         Command::Allow { path, service, inbound, outbound_only, exact, local, anywhere } => {
             let path = win::resolve_path(&path)?;
             if config::abused_tool(&path) {
@@ -264,6 +287,17 @@ fn print_reply(reply: Reply) -> Result<(), String> {
                     println!("  {} learned rule(s) for such tools suspended; `phoswire list` shows them", s.suspended);
                 }
             }
+            match s.user_services {
+                Some(true) => println!("  services acting as a signed-in user: allowed (TCP 80 and 443)"),
+                Some(false) => {
+                    println!(
+                        "  services acting as a signed-in user: blocked{}",
+                        if s.user_services_held { " (paranoid mode's default)" } else { "" }
+                    );
+                    println!("  Windows Update may fail; `phoswire user-services on` allows them.");
+                }
+                None => {}
+            }
             let c = &s.counters;
             println!(
                 "  events:  {} allowed, {} dropped, {} ignored",
@@ -347,7 +381,7 @@ fn print_reply(reply: Reply) -> Result<(), String> {
                 println!("update into a new folder. Only folders that just administrators can add to qualify.");
             }
         }
-        Reply::Blocked { entries } => {
+        Reply::Blocked { entries, .. } => {
             if entries.is_empty() {
                 println!("Nothing has been blocked.");
             }
@@ -360,8 +394,21 @@ fn print_reply(reply: Reply) -> Result<(), String> {
                     b.remote,
                     b.count,
                     age(b.last),
-                    if b.local_only { "  (outside the local network)" } else { "" }
+                    match (b.local_only, b.as_user) {
+                        (true, _) => "  (outside the local network)",
+                        (_, true) => "  (acting as a signed-in user)",
+                        _ => "",
+                    }
                 );
+                if b.remotes.len() > 1 {
+                    println!("      also: {}", b.remotes[1..].join(", "));
+                }
+            }
+            if entries.iter().any(|b| b.as_user) {
+                println!();
+                println!("\"acting as a signed-in user\": a Windows service connecting on a user's behalf, as Windows");
+                println!("Update and account sign-in do. Rules for a service do not match these connections, so");
+                println!("learning cannot fix them; `phoswire user-services on` allows them on TCP ports 80 and 443.");
             }
             if entries.iter().any(|b| b.local_only) {
                 println!();
@@ -462,6 +509,18 @@ mod tests {
         assert!(matches!(parse(&["--local"]).map(|c| c.command), Ok(Command::Allow { local: true, anywhere: false, .. })));
         assert!(matches!(parse(&[]).map(|c| c.command), Ok(Command::Allow { local: false, anywhere: false, .. })));
         assert!(parse(&["--local", "--anywhere"]).is_err());
+    }
+
+    #[test]
+    fn user_services_takes_on_off_or_default() {
+        let parse = |arg: &str| match Cli::try_parse_from(["phoswire", "user-services", arg]).map(|c| c.command) {
+            Ok(Command::UserServices { setting }) => Some(setting.choice()),
+            _ => None,
+        };
+        assert_eq!(parse("on"), Some(Some(true)));
+        assert_eq!(parse("off"), Some(Some(false)));
+        assert_eq!(parse("default"), Some(None));
+        assert_eq!(parse("maybe"), None);
     }
 
     #[test]
