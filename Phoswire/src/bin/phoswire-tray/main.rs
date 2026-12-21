@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 
 use phoswire::config::{self, Config, Mode, Source};
 use phoswire::conns::{self, AppConnections};
-use phoswire::ipc::{self, BlocklistHit, Reply, Request};
+use phoswire::ipc::{self, BlocklistHit, LocalDns, Reply, Request};
 use phoswire::service;
 use phoswire::win::{self, wide};
 use windows_sys::core::w;
@@ -122,12 +122,21 @@ struct Shared {
     latest: Mutex<Option<Snapshot>>,
     /// The newest list of blocklist hits, until the window takes it.
     hits: Mutex<Option<Vec<BlocklistHit>>>,
-    /// Paranoid mode has blocked a Windows service acting as a
-    /// signed-in user, as Windows Update does.
-    user_services_blocked: AtomicBool,
+    /// What the service last said about blocks worth pointing out.
+    problems: Mutex<Problems>,
     /// Look at the connections on the next wake-up, whenever the last look was.
     refresh: AtomicBool,
     worker: OnceLock<Thread>,
+}
+
+/// Blocks that break something without saying why.
+#[derive(Clone, Default)]
+struct Problems {
+    /// Paranoid mode has blocked a Windows service acting as a signed-in
+    /// user, as Windows Update does.
+    user_services: bool,
+    /// The program that does this machine's name lookups is not whitelisted.
+    dns: Option<LocalDns>,
 }
 
 struct App {
@@ -149,14 +158,16 @@ struct App {
     hits: Vec<BlocklistHit>,
     /// The user has been told that such services are blocked.
     user_services_told: bool,
+    /// The blocked name-lookup program the user was last told about.
+    dns_told: Option<LocalDns>,
     /// What the last notification was about, for when it is clicked.
     notified: Notice,
 }
 
-#[derive(Clone, Copy)]
 enum Notice {
     Hits,
     UserServices,
+    Dns(LocalDns),
 }
 
 thread_local! {
@@ -277,7 +288,7 @@ fn main() {
             visible: AtomicBool::new(!hidden),
             latest: Mutex::new(None),
             hits: Mutex::new(None),
-            user_services_blocked: AtomicBool::new(false),
+            problems: Mutex::new(Problems::default()),
             refresh: AtomicBool::new(false),
             worker: OnceLock::new(),
         });
@@ -298,6 +309,7 @@ fn main() {
             alerts: alerts::Tracker::default(),
             hits: Vec::new(),
             user_services_told: false,
+            dns_told: None,
             notified: Notice::Hits,
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
@@ -321,7 +333,8 @@ fn main() {
                 if s.refresh.swap(false, Ordering::Relaxed) || due {
                     let snapshot = fetch(preview);
                     *s.latest.lock().unwrap() = Some(snapshot);
-                    s.user_services_blocked.store(user_services_blocked(preview), Ordering::Relaxed);
+                    let problems = fetch_problems(preview);
+                    *s.problems.lock().unwrap() = problems;
                     PostMessageW(hwnd_value as HWND, WM_SNAPSHOT, 0, 0);
                     looked = Some(Instant::now());
                 }
@@ -375,14 +388,17 @@ fn fetch_hits(preview: bool) -> Option<Vec<BlocklistHit>> {
     }
 }
 
-/// Whether a Windows service acting as a signed-in user has been blocked
-/// by paranoid mode.
-fn user_services_blocked(preview: bool) -> bool {
-    !preview
-        && matches!(
-            ipc::view_request(&Request::Blocked),
-            Ok(Reply::Blocked { entries, user_services_held: true }) if entries.iter().any(|b| b.as_user && !b.inbound)
-        )
+fn fetch_problems(preview: bool) -> Problems {
+    if preview {
+        return Problems::default();
+    }
+    match ipc::view_request(&Request::Blocked) {
+        Ok(Reply::Blocked { entries, user_services_held, dns_blocked }) => Problems {
+            user_services: user_services_held && entries.iter().any(|b| b.as_user && !b.inbound),
+            dns: dns_blocked,
+        },
+        _ => Problems::default(),
+    }
 }
 
 /// Treats every program that has a connection as if it were whitelisted.
@@ -515,8 +531,9 @@ impl App {
             self.snapshot = Some(s);
             self.render();
         }
+        let problems = self.shared.problems.lock().unwrap().clone();
         // Said once, and again only if it was put right in between.
-        let blocked = self.shared.user_services_blocked.load(Ordering::Relaxed);
+        let blocked = problems.user_services;
         if blocked && !self.user_services_told {
             self.notified = Notice::UserServices;
             self.notify(
@@ -526,6 +543,20 @@ impl App {
             );
         }
         self.user_services_told = blocked;
+        // Once per program: it drops out of sight whenever it restarts, which
+        // is no reason to say it again.
+        if let Some(dns) = problems.dns.filter(|d| self.dns_told.as_ref() != Some(d)) {
+            self.notify(
+                "Phoswire is blocking name lookups",
+                &format!(
+                    "{} looks up web addresses for this PC and is not whitelisted, so most connections will fail. \
+                     Click for details.",
+                    alerts::program(&dns.path)
+                ),
+            );
+            self.notified = Notice::Dns(dns.clone());
+            self.dns_told = Some(dns);
+        }
     }
 
     fn render(&mut self) {
@@ -622,7 +653,7 @@ impl App {
 
     /// The notification was clicked: details of whatever it was about.
     fn show_notified(&self) {
-        match self.notified {
+        match &self.notified {
             Notice::Hits => self.show_hits(),
             Notice::UserServices => {
                 let text = wide(
@@ -632,6 +663,22 @@ impl App {
                      Paranoid mode blocks these connections, because any program can use BITS to download files.\n\n\
                      To install updates, untick \u{201c}Paranoid mode\u{201d} in the tray menu, and tick it again afterwards.",
                 );
+                unsafe { MessageBoxW(self.hwnd, text.as_ptr(), w!("Phoswire"), MB_OK | MB_ICONWARNING) };
+            }
+            Notice::Dns(dns) => {
+                let how = match dns.service {
+                    Some(_) => String::new(),
+                    None => "choose \u{201c}Manage whitelist\u{2026}\u{201d} in the tray menu and add it, or ".into(),
+                };
+                let text = wide(&format!(
+                    "Windows sends this PC's name lookups to:\n\n{}\n\n\
+                     Ad blockers, encrypted-DNS programs and some VPNs work this way. It is not whitelisted, so it \
+                     cannot look anything up, and most connections will fail, Windows Update included.\n\n\
+                     If you installed this program, allow it: {how}run this in an elevated terminal:\n\n{}\n\n\
+                     If you do not recognise it, do not allow it. Check your DNS settings and scan for malware.",
+                    dns.path,
+                    dns.allow_command()
+                ));
                 unsafe { MessageBoxW(self.hwnd, text.as_ptr(), w!("Phoswire"), MB_OK | MB_ICONWARNING) };
             }
         }
