@@ -203,6 +203,13 @@ pub fn is_local(addr: IpAddr) -> bool {
         || local_nets().iter().any(|n| n.contains(addr))
 }
 
+/// The services that find and download Windows updates. They are allowed out
+/// of the box, so that a machine set up without learning mode is not cut off
+/// from security updates without anyone noticing. BITS is left out: it
+/// downloads for any program that asks. Delivery Optimization (`DoSvc`) can
+/// be asked too, but nearly all update downloads go through it.
+const UPDATE_SERVICES: [&str; 3] = ["wuauserv", "UsoSvc", "DoSvc"];
+
 /// Builds the WFP application id for an executable path.
 pub fn app_id(path: &str) -> Result<Vec<u8>, String> {
     if path.eq_ignore_ascii_case(SYSTEM_APP) {
@@ -343,6 +350,29 @@ pub fn build_policy(cfg: &Config) -> (Vec<FilterSpec>, Vec<String>) {
             (Err(e), _) | (_, Err(e)) => warnings.push(format!(
                 "Windows services acting as a signed-in user are not allowed, so Windows Update may fail: {e}"
             )),
+        }
+    }
+
+    // The requests they make as themselves; the permit above has the rest.
+    for service in UPDATE_SERVICES {
+        match (svchost.clone(), win::service_sd(service)) {
+            (Ok(app), Ok(sd)) => {
+                for layer in Layer::OUTBOUND {
+                    specs.push(FilterSpec::permit(
+                        format!("Phoswire: Windows Update ({service})"),
+                        layer,
+                        W_ESSENTIAL,
+                        vec![
+                            Cond::App(app.clone()),
+                            Cond::UserSd(sd.clone()),
+                            Cond::Protocol(IPPROTO_TCP),
+                            Cond::RemotePort(80),
+                            Cond::RemotePort(443),
+                        ],
+                    ));
+                }
+            }
+            (Err(e), _) | (_, Err(e)) => warnings.push(format!("Windows Update rule for {service} skipped: {e}")),
         }
     }
 
@@ -1321,6 +1351,30 @@ mod tests {
         assert_eq!(permits(Mode::Normal, true, Some(true)), on, "unless asked for");
         assert!(permits(Mode::Normal, false, Some(false)).is_empty());
         assert!(permits(Mode::Disabled, false, Some(true)).is_empty());
+    }
+
+    #[test]
+    fn update_services_are_allowed_without_any_rule() {
+        for (mode, paranoid) in [(Mode::Normal, false), (Mode::Normal, true), (Mode::Learning, false)] {
+            let (specs, warnings) = build_policy(&Config { mode, paranoid, ..Config::default() });
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let updates: Vec<_> = specs.iter().filter(|s| s.name.starts_with("Phoswire: Windows Update")).collect();
+            assert_eq!(updates.len(), 6);
+            for service in ["wuauserv", "UsoSvc", "DoSvc"] {
+                let want = [
+                    Cond::App(app_id(&svchost()).unwrap()),
+                    Cond::UserSd(win::service_sd(service).unwrap()),
+                    Cond::Protocol(IPPROTO_TCP),
+                    Cond::RemotePort(80),
+                    Cond::RemotePort(443),
+                ];
+                let layers: Vec<_> = updates.iter().filter(|s| s.permit && s.conds == want).map(|s| s.layer).collect();
+                assert_eq!(layers, Layer::OUTBOUND, "{service}");
+            }
+            // BITS works for any program, so it is never allowed by itself.
+            let bits = Cond::UserSd(win::service_sd("BITS").unwrap());
+            assert!(!specs.iter().any(|s| s.conds.contains(&bits)));
+        }
     }
 
     #[test]
