@@ -376,6 +376,27 @@ pub fn build_policy(cfg: &Config) -> (Vec<FilterSpec>, Vec<String>) {
         }
     }
 
+    // Clock sync, scoped to the Windows Time service only. A clock that has
+    // drifted far enough makes every secure connection fail.
+    match (svchost.clone(), win::service_sd("W32Time")) {
+        (Ok(app), Ok(sd)) => {
+            for layer in Layer::OUTBOUND {
+                specs.push(FilterSpec::permit(
+                    "Phoswire: clock sync",
+                    layer,
+                    W_ESSENTIAL,
+                    vec![
+                        Cond::App(app.clone()),
+                        Cond::UserSd(sd.clone()),
+                        Cond::Protocol(IPPROTO_UDP),
+                        Cond::RemotePort(123),
+                    ],
+                ));
+            }
+        }
+        (Err(e), _) | (_, Err(e)) => warnings.push(format!("clock sync rule skipped: {e}")),
+    }
+
     // Name resolution, scoped to the DNS Client service only.
     match (svchost, win::service_sd("Dnscache")) {
         (Ok(app), Ok(sd)) => {
@@ -1372,6 +1393,23 @@ mod tests {
             // BITS works for any program, so it is never allowed by itself.
             let bits = Cond::UserSd(win::service_sd("BITS").unwrap());
             assert!(!specs.iter().any(|s| s.conds.contains(&bits)));
+        }
+    }
+
+    #[test]
+    fn only_the_time_service_may_sync_the_clock_without_a_rule() {
+        let want = [
+            Cond::App(app_id(&svchost()).unwrap()),
+            Cond::UserSd(win::service_sd("W32Time").unwrap()),
+            Cond::Protocol(IPPROTO_UDP),
+            Cond::RemotePort(123),
+        ];
+        for paranoid in [false, true] {
+            let (specs, warnings) = build_policy(&Config { paranoid, ..Config::default() });
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let ntp: Vec<_> = specs.iter().filter(|s| s.conds.contains(&Cond::RemotePort(123))).collect();
+            assert_eq!(ntp.iter().map(|s| s.layer).collect::<Vec<_>>(), Layer::OUTBOUND);
+            assert!(ntp.iter().all(|s| s.permit && s.conds == want));
         }
     }
 
