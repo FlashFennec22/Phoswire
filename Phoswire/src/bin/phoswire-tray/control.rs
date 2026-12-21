@@ -1,5 +1,5 @@
-//! Starting and stopping the service and switching learning mode, paranoid mode and
-//! services acting as a user from the tray menu.
+//! Starting and stopping the service and switching learning and paranoid mode from the
+//! tray menu.
 //!
 //! Like the whitelist window, these need administrator rights the tray does
 //! not have. Each menu item starts a second copy of this program
@@ -35,21 +35,11 @@ pub enum Action {
     LearningOff,
     ParanoidOn,
     ParanoidOff,
-    UserServicesOn,
-    UserServicesOff,
 }
 
 impl Action {
-    const ALL: [Action; 8] = [
-        Action::Start,
-        Action::Stop,
-        Action::LearningOn,
-        Action::LearningOff,
-        Action::ParanoidOn,
-        Action::ParanoidOff,
-        Action::UserServicesOn,
-        Action::UserServicesOff,
-    ];
+    const ALL: [Action; 6] =
+        [Action::Start, Action::Stop, Action::LearningOn, Action::LearningOff, Action::ParanoidOn, Action::ParanoidOff];
 
     fn arg(self) -> &'static str {
         match self {
@@ -59,8 +49,6 @@ impl Action {
             Action::LearningOff => "learning-off",
             Action::ParanoidOn => "paranoid-on",
             Action::ParanoidOff => "paranoid-off",
-            Action::UserServicesOn => "user-services-on",
-            Action::UserServicesOff => "user-services-off",
         }
     }
 
@@ -76,8 +64,6 @@ impl Action {
             Action::LearningOff => "switch off learning mode",
             Action::ParanoidOn => "switch on paranoid mode",
             Action::ParanoidOff => "switch off paranoid mode",
-            Action::UserServicesOn => "allow Windows services acting as a user",
-            Action::UserServicesOff => "block Windows services acting as a user",
         }
     }
 
@@ -90,8 +76,6 @@ impl Action {
             Action::LearningOff => Request::SetMode { mode: Mode::Normal, hours: None },
             Action::ParanoidOn => Request::SetParanoid { on: true },
             Action::ParanoidOff => Request::SetParanoid { on: false },
-            Action::UserServicesOn => Request::SetUserServices { on: Some(true) },
-            Action::UserServicesOff => Request::SetUserServices { on: Some(false) },
         };
         match ipc::request(&request)? {
             Reply::Done { .. } => Ok(()),
@@ -128,8 +112,7 @@ pub fn run(args: &[String]) {
         .and_then(|i| args.get(i + 1))
         .and_then(|a| Action::parse(a));
     let Some(action) = action else {
-        let known: Vec<_> = Action::ALL.iter().map(|a| a.arg()).collect();
-        message(null_mut(), &format!("Unknown action. Use --control with one of: {}.", known.join(", ")));
+        message(null_mut(), "Unknown action. Use --control start, stop, learning-on, learning-off, paranoid-on or paranoid-off.");
         return;
     };
     if !win::is_elevated() {

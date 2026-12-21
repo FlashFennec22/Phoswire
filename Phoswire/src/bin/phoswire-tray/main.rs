@@ -8,8 +8,7 @@
 //! (`manage`) and the IP blocklists (`blocklists`) happens in separate
 //! windows that run with administrator rights, started from the tray menu
 //! through UAC. Starting and stopping the
-//! service and switching learning mode, paranoid mode and services acting as
-//! a user on and off (`control`) likewise run in
+//! service and switching learning and paranoid mode on and off (`control`) likewise run in
 //! a short-lived elevated copy of this program.
 //!
 //!   phoswire-tray            open the window (or bring it up if running)
@@ -19,8 +18,7 @@
 //!   phoswire-tray --blocklists
 //!                            open the blocklists window (asks for
 //!                            administrator rights)
-//!   phoswire-tray --control start|stop|learning-on|learning-off|paranoid-on|paranoid-off|
-//!                          user-services-on|user-services-off
+//!   phoswire-tray --control start|stop|learning-on|learning-off|paranoid-on|paranoid-off
 //!                            do that one thing (asks for administrator
 //!                            rights)
 //!   phoswire-tray --preview  without the service: every program with a
@@ -98,7 +96,6 @@ const IDM_LEARNING: usize = 6;
 const IDM_HITS: usize = 7;
 const IDM_BLOCKLISTS: usize = 8;
 const IDM_PARANOID: usize = 9;
-const IDM_USER_SERVICES: usize = 10;
 
 /// How often the list is refreshed while the window is open, and the tray
 /// tooltip while it is not.
@@ -113,7 +110,7 @@ const HITS_POLL: Duration = Duration::from_secs(5);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 enum Snapshot {
-    Ok { mode: Mode, paranoid: bool, user_services: bool, apps: Vec<AppConnections> },
+    Ok { mode: Mode, paranoid: bool, apps: Vec<AppConnections> },
     /// The service is installed but not running.
     Stopped,
     Err(String),
@@ -125,7 +122,7 @@ struct Shared {
     latest: Mutex<Option<Snapshot>>,
     /// The newest list of blocklist hits, until the window takes it.
     hits: Mutex<Option<Vec<BlocklistHit>>>,
-    /// Paranoid mode's default has blocked a Windows service acting as a
+    /// Paranoid mode has blocked a Windows service acting as a
     /// signed-in user, as Windows Update does.
     user_services_blocked: AtomicBool,
     /// Look at the connections on the next wake-up, whenever the last look was.
@@ -355,12 +352,10 @@ fn main() {
 /// connection table alone.
 fn fetch(preview: bool) -> Snapshot {
     if preview {
-        return Snapshot::Ok { mode: Mode::Normal, paranoid: false, user_services: true, apps: preview_apps() };
+        return Snapshot::Ok { mode: Mode::Normal, paranoid: false, apps: preview_apps() };
     }
     match ipc::view_request(&Request::Connections) {
-        Ok(Reply::Connections { mode, paranoid, user_services, apps }) => {
-            Snapshot::Ok { mode, paranoid, user_services, apps }
-        }
+        Ok(Reply::Connections { mode, paranoid, apps }) => Snapshot::Ok { mode, paranoid, apps },
         Ok(Reply::Error { message }) => Snapshot::Err(message),
         Ok(_) => Snapshot::Err("unexpected answer from the service".into()),
         Err(_) if service::running() == Some(false) => Snapshot::Stopped,
@@ -381,7 +376,7 @@ fn fetch_hits(preview: bool) -> Option<Vec<BlocklistHit>> {
 }
 
 /// Whether a Windows service acting as a signed-in user has been blocked
-/// by paranoid mode's default. Not when the user chose to block them.
+/// by paranoid mode.
 fn user_services_blocked(preview: bool) -> bool {
     !preview
         && matches!(
@@ -593,11 +588,6 @@ impl App {
         matches!(self.snapshot, Some(Snapshot::Ok { paranoid: true, .. }))
     }
 
-    /// Whether the service last said services acting as a user may connect.
-    fn user_services(&self) -> bool {
-        matches!(self.snapshot, Some(Snapshot::Ok { user_services: true, .. }))
-    }
-
     /// Looks at the service again now, after it was started, stopped or
     /// switched from the menu.
     fn refresh_now(&self) {
@@ -640,8 +630,7 @@ impl App {
                      your identity instead of their own. Phoswire then cannot tell which service it is, and whitelisting \
                      the service or using learning mode does not help.\n\n\
                      Paranoid mode blocks these connections, because any program can use BITS to download files.\n\n\
-                     To let Windows Update work, tick \u{201c}Windows services acting as you\u{201d} in the tray menu. To \
-                     keep them blocked without this notification, run `phoswire user-services off` in an elevated terminal.",
+                     To install updates, untick \u{201c}Paranoid mode\u{201d} in the tray menu, and tick it again afterwards.",
                 );
                 unsafe { MessageBoxW(self.hwnd, text.as_ptr(), w!("Phoswire"), MB_OK | MB_ICONWARNING) };
             }
@@ -704,7 +693,6 @@ fn tray_menu(hwnd: HWND) {
     let running = service::running();
     let learning = with_app(|a| a.learning()).unwrap_or(false);
     let paranoid = with_app(|a| a.paranoid()).unwrap_or(false);
-    let user_services = with_app(|a| a.user_services()).unwrap_or(false);
     let enabled = |on: bool| if on { MF_ENABLED } else { MF_GRAYED };
     unsafe {
         let menu = CreatePopupMenu();
@@ -726,12 +714,6 @@ fn tray_menu(hwnd: HWND) {
             MF_STRING | enabled(running == Some(true)) | if paranoid { MF_CHECKED } else { MF_UNCHECKED },
             IDM_PARANOID,
             w!("&Paranoid mode"),
-        );
-        AppendMenuW(
-            menu,
-            MF_STRING | enabled(running == Some(true)) | if user_services { MF_CHECKED } else { MF_UNCHECKED },
-            IDM_USER_SERVICES,
-            w!("&Windows services acting as you"),
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("E&xit tray icon"));
@@ -802,13 +784,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let action = match with_app(|a| a.paranoid()) {
                         Some(true) => control::Action::ParanoidOff,
                         _ => control::Action::ParanoidOn,
-                    };
-                    control::launch(hwnd, action, WM_CONTROL_DONE);
-                }
-                IDM_USER_SERVICES => {
-                    let action = match with_app(|a| a.user_services()) {
-                        Some(true) => control::Action::UserServicesOff,
-                        _ => control::Action::UserServicesOn,
                     };
                     control::launch(hwnd, action, WM_CONTROL_DONE);
                 }

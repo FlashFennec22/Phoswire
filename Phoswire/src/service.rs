@@ -490,8 +490,6 @@ impl Core {
                     unresolved: self.unresolved.clone(),
                     held: self.held.clone(),
                     paranoid: self.cfg.paranoid,
-                    user_services: Some(self.cfg.user_services_allowed()),
-                    user_services_held: self.cfg.user_services_held(),
                     suspended: self.cfg.rules.iter().filter(|r| self.cfg.suspends(r)).count(),
                     counters: self.counters.clone(),
                 }))
@@ -602,7 +600,6 @@ impl Core {
             }
             Request::List => Ok(Reply::Rules { rules: self.cfg.rules.clone(), paranoid: self.cfg.paranoid }),
             Request::SetParanoid { on } => self.set_paranoid(on),
-            Request::SetUserServices { on } => self.set_user_services(on),
             Request::Blocked => {
                 let mut entries: Vec<Blocked> = self.blocked.values().cloned().collect();
                 entries.sort_by_key(|b| std::cmp::Reverse(b.last));
@@ -618,7 +615,6 @@ impl Core {
                 Ok(Reply::Connections {
                     mode: self.cfg.mode,
                     paranoid: self.cfg.paranoid,
-                    user_services: self.cfg.user_services_allowed(),
                     apps: conns::collect(&rules),
                 })
             }
@@ -940,37 +936,13 @@ impl Core {
                 affected.join("\n  ")
             ));
         }
-        if on && !self.cfg.user_services_allowed() {
+        if on {
             message.push_str(
                 "\nWarning: Windows services can no longer connect while acting as a signed-in user, so Windows \
-                 Update and Microsoft account sign-in may fail. `phoswire user-services on` allows it; it also \
-                 lets any program download through BITS, as `bitsadmin` does.",
+                 Update and Microsoft account sign-in may fail. To install updates, switch paranoid mode off for as \
+                 long as it takes.",
             );
         }
-        Ok(Reply::Done { message })
-    }
-
-    /// Allows or blocks services acting as a signed-in user, or goes back to
-    /// the default (see `Config::user_services_allowed`).
-    fn set_user_services(&mut self, on: Option<bool>) -> Result<Reply, String> {
-        let mut new = self.cfg.clone();
-        new.user_services = on;
-        self.commit(new)?;
-        let allowed = self.cfg.user_services_allowed();
-        let state = format!(
-            "Windows services acting as a signed-in user: {}{}",
-            if allowed { "allowed" } else { "blocked" },
-            if on.is_none() { " (default)" } else { "" }
-        );
-        log(&state);
-        let message = if allowed {
-            format!(
-                "{state}\nsvchost.exe may connect to TCP ports 80 and 443 on a user's behalf, as Windows Update, \
-                 BITS and Microsoft account sign-in do."
-            )
-        } else {
-            format!("{state}\nWindows Update and Microsoft account sign-in may fail, even if their services are whitelisted.")
-        };
         Ok(Reply::Done { message })
     }
 
@@ -1517,12 +1489,12 @@ fn answer(core: &Mutex<Core>, req: Request) -> Reply {
             }
         }
         Request::Connections => {
-            let (mode, paranoid, user_services, rules) = {
+            let (mode, paranoid, rules) = {
                 let core = core.lock().unwrap();
                 let rules: Vec<_> = core.cfg.active_rules().cloned().collect();
-                (core.cfg.mode, core.cfg.paranoid, core.cfg.user_services_allowed(), rules)
+                (core.cfg.mode, core.cfg.paranoid, rules)
             };
-            Reply::Connections { mode, paranoid, user_services, apps: conns::collect(&rules) }
+            Reply::Connections { mode, paranoid, apps: conns::collect(&rules) }
         }
         req => core.lock().unwrap().handle(req),
     }

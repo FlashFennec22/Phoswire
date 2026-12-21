@@ -104,10 +104,6 @@ pub enum Request {
     BlocklistRemove { name: String },
     /// Switch paranoid mode on or off (see [`crate::config::Config::paranoid`]).
     SetParanoid { on: bool },
-    /// Let Windows services connect while acting as a signed-in user, or
-    /// not; `None` goes back to the default (see
-    /// [`crate::config::Config::user_services_allowed`]).
-    SetUserServices { on: Option<bool> },
     Blocklists,
     /// Connections stopped by a blocklist since the service started.
     BlocklistHits,
@@ -158,14 +154,6 @@ pub struct Status {
     /// Learned rules paranoid mode holds out of force.
     #[serde(default)]
     pub suspended: usize,
-    /// Whether Windows services acting as a signed-in user may connect
-    /// (see [`crate::config::Config::user_services_allowed`]). Older
-    /// services leave it out.
-    #[serde(default)]
-    pub user_services: Option<bool>,
-    /// They may not, by paranoid mode's default rather than by choice.
-    #[serde(default)]
-    pub user_services_held: bool,
     #[serde(default)]
     pub counters: Counters,
 }
@@ -255,7 +243,8 @@ pub enum Reply {
     },
     Blocked {
         entries: Vec<Blocked>,
-        /// See [`Status::user_services_held`].
+        /// Paranoid mode is blocking services acting as a signed-in user
+        /// (see [`crate::config::Config::user_services_held`]).
         #[serde(default)]
         user_services_held: bool,
     },
@@ -263,9 +252,6 @@ pub enum Reply {
         mode: Mode,
         #[serde(default)]
         paranoid: bool,
-        /// See [`Status::user_services`].
-        #[serde(default)]
-        user_services: bool,
         apps: Vec<AppConnections>,
     },
     Blocklists {

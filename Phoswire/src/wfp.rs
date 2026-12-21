@@ -1331,13 +1331,13 @@ mod tests {
     }
 
     #[test]
-    fn services_acting_as_a_user_get_web_access_unless_paranoid_or_switched_off() {
-        let permits = |mode, paranoid, user_services| {
-            let (specs, warnings) = build_policy(&Config { mode, paranoid, user_services, ..Config::default() });
+    fn services_acting_as_a_user_get_web_access_unless_paranoid() {
+        let permits = |mode, paranoid| {
+            let (specs, warnings) = build_policy(&Config { mode, paranoid, ..Config::default() });
             assert!(warnings.is_empty(), "{warnings:?}");
             specs.into_iter().filter(|s| s.weight == W_USER_SERVICES).collect::<Vec<_>>()
         };
-        let on = permits(Mode::Normal, false, None);
+        let on = permits(Mode::Normal, false);
         assert_eq!(on.iter().map(|s| s.layer).collect::<Vec<_>>(), Layer::OUTBOUND);
         let want = [
             Cond::App(app_id(&svchost()).unwrap()),
@@ -1347,10 +1347,8 @@ mod tests {
             Cond::RemotePort(443),
         ];
         assert!(on.iter().all(|s| s.permit && s.conds == want));
-        assert!(permits(Mode::Normal, true, None).is_empty(), "paranoid mode leaves it out");
-        assert_eq!(permits(Mode::Normal, true, Some(true)), on, "unless asked for");
-        assert!(permits(Mode::Normal, false, Some(false)).is_empty());
-        assert!(permits(Mode::Disabled, false, Some(true)).is_empty());
+        assert!(permits(Mode::Normal, true).is_empty(), "paranoid mode leaves it out");
+        assert!(permits(Mode::Disabled, false).is_empty());
     }
 
     #[test]

@@ -413,13 +413,10 @@ pub struct Config {
     /// stay off the network unless allowed by hand. Learning never
     /// whitelists them and blocks them while it runs, and the rules learning
     /// made for them before are suspended ([`suspended`]), not deleted.
+    /// It also blocks services acting as a signed-in user
+    /// ([`Config::user_services_allowed`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paranoid: bool,
-    /// Whether Windows services may connect while acting as a signed-in
-    /// user (see [`Config::user_services_allowed`]). Unset: yes, except in
-    /// paranoid mode.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user_services: Option<bool>,
 }
 
 /// An imported IP blocklist.
@@ -466,7 +463,6 @@ impl Default for Config {
             rules: Vec::new(),
             blocklists: Vec::new(),
             paranoid: false,
-            user_services: None,
         }
     }
 }
@@ -576,16 +572,16 @@ impl Config {
     /// however often the service is learned. The permit cannot be limited to
     /// one service for the same reason: BITS makes downloads for any program
     /// that asks, `bitsadmin` included, which is why paranoid mode leaves it
-    /// out unless told otherwise.
+    /// out.
     pub fn user_services_allowed(&self) -> bool {
-        self.user_services.unwrap_or(!self.paranoid)
+        !self.paranoid
     }
 
-    /// True when paranoid mode's default, not a choice made by hand, keeps
-    /// such connections blocked: the case worth pointing out, because
-    /// Windows Update fails without saying why.
+    /// True while paranoid mode is blocking such connections, which is worth
+    /// pointing out because Windows Update fails without saying why.
+    /// Learning leaves outbound traffic open, so nothing is blocked then.
     pub fn user_services_held(&self) -> bool {
-        self.mode == Mode::Normal && self.user_services.is_none() && !self.user_services_allowed()
+        self.mode == Mode::Normal && !self.user_services_allowed()
     }
 
     /// True when paranoid mode holds `rule` out of force (see [`suspended`]).
@@ -692,19 +688,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn user_services_follow_paranoid_mode_unless_chosen() {
-        // As saved before the setting existed.
-        let mut cfg: Config = serde_json::from_str(r#"{"mode":"normal","rules":[]}"#).unwrap();
+    fn user_services_follow_paranoid_mode() {
+        // A test build saved a setting of its own; it no longer counts.
+        let mut cfg: Config = serde_json::from_str(r#"{"mode":"normal","rules":[],"user_services":false}"#).unwrap();
         assert!(cfg.user_services_allowed() && !cfg.user_services_held());
-        assert!(!serde_json::to_string(&cfg).unwrap().contains("user_services"));
         cfg.paranoid = true;
         assert!(!cfg.user_services_allowed() && cfg.user_services_held());
-        // Chosen by hand: paranoid mode does not change it, nor is it news.
-        cfg.user_services = Some(false);
-        assert!(!cfg.user_services_allowed() && !cfg.user_services_held());
-        cfg.user_services = Some(true);
-        let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
-        assert!(back.user_services_allowed() && !back.user_services_held());
+        cfg.mode = Mode::Learning;
+        assert!(!cfg.user_services_held(), "nothing outbound is blocked while learning");
     }
 
     #[test]

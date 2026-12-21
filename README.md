@@ -25,6 +25,7 @@ Paranoid mode, off by default, keeps these tools off the network unless you allo
 - **Learning never whitelists them.**
 - **Rules learning made for them are suspended, not deleted.** `phoswire list` and the whitelist window mark them `suspended by paranoid mode`, and switching paranoid mode off brings them back as they were.
 - **Rules you added by hand stay in force.** If you use one of these tools yourself, `phoswire allow <path>` (or *Add entry…* in the whitelist window) lets it connect; allowing a suspended rule makes it one you added.
+- **Windows services cannot connect on your behalf,** so Windows Update and Microsoft account sign-in may fail (see *Will it block Windows Update?*).
 
 Some software uses these tools quietly to update itself or fetch something, and stops working in paranoid mode until the tool is allowed; `phoswire blocked` shows what was stopped. Copies of these tools elsewhere in the Windows folder (`WinSxS`) are not blocked while learning, although learning still leaves them out.
 
@@ -39,9 +40,9 @@ Phoswire therefore lets `svchost.exe` connect to TCP ports 80 and 443 while it a
 - It covers every Windows service that acts as a user. That includes BITS, which downloads (and uploads) files for any program that asks, whether or not that program is whitelisted.
 - Malware running as you could start `svchost.exe` itself and connect through it.
 
-Blocklists still apply to these connections. To switch it off or on, use `phoswire user-services off` or `on`, or *Windows services acting as you* in the tray menu. `phoswire user-services default` goes back to the default: on, except in paranoid mode.
+Blocklists still apply to these connections.
 
-**Paranoid mode blocks these connections by default,** because BITS would be a way round its block on `bitsadmin`. Windows Update may then fail, sometimes while still saying that you are up to date. The tray shows a notification when this happens, and `phoswire user-services on` allows them in paranoid mode too. While learning mode is on, all outbound connections by `svchost.exe` are open either way.
+**Paranoid mode blocks these connections,** because BITS would be a way round its block on `bitsadmin`. Windows Update may then fail, sometimes while still saying that you are up to date, and the tray shows a notification when such a connection is blocked. To install updates, switch paranoid mode off and back on afterwards. While learning mode is on, these connections are open even in paranoid mode.
 
 `phoswire blocked` marks connections of this kind `acting as a signed-in user`.
 
@@ -70,7 +71,6 @@ The same menu can also start and stop the firewall and switch learning mode, eac
 - *Start Phoswire* and *Stop Phoswire* start and stop the service, like `phoswire start` and `phoswire stop`. While it is stopped, only Windows Firewall applies.
 - *Learning mode* is checked while learning is on. Clicking it switches learning on, or back to normal mode. Unlike `phoswire mode learning --hours N`, learning switched on here has no end time, so remember to switch it off.
 - *Paranoid mode* is checked while paranoid mode is on (see *What does paranoid mode do?*). Clicking it switches paranoid mode on or off.
-- *Windows services acting as you* is checked while those connections are allowed (see *Will it block Windows Update?*).
 
 ## How do I use it?
 
