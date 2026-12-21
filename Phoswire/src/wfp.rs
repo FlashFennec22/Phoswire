@@ -47,9 +47,13 @@ const W_PARANOID: u8 = 4;
 /// program whitelisted for the local network only is blocked everywhere
 /// else, as the default block does outside learning.
 const W_LOCAL_ONLY: u8 = 5;
+/// Services acting as a signed-in user. Its own weight only so that it can
+/// be told from the rules.
+const W_USER_SERVICES: u8 = 7;
 const W_APP: u8 = 8;
 const _: () = assert!(W_LEARN < W_PARANOID && W_PARANOID < W_APP);
 const _: () = assert!(W_LEARN < W_LOCAL_ONLY && W_LOCAL_ONLY + 1 < W_APP);
+const _: () = assert!(W_LOCAL_ONLY + 1 < W_USER_SERVICES && W_USER_SERVICES < W_APP);
 const W_ESSENTIAL: u8 = 12;
 const W_LOOPBACK: u8 = 15;
 
@@ -199,6 +203,13 @@ pub fn is_local(addr: IpAddr) -> bool {
         || local_nets().iter().any(|n| n.contains(addr))
 }
 
+/// The services that find and download Windows updates. They are allowed out
+/// of the box, so that a machine set up without learning mode is not cut off
+/// from security updates without anyone noticing. BITS is left out: it
+/// downloads for any program that asks. Delivery Optimization (`DoSvc`) can
+/// be asked too, but nearly all update downloads go through it.
+const UPDATE_SERVICES: [&str; 3] = ["wuauserv", "UsoSvc", "DoSvc"];
+
 /// Builds the WFP application id for an executable path.
 pub fn app_id(path: &str) -> Result<Vec<u8>, String> {
     if path.eq_ignore_ascii_case(SYSTEM_APP) {
@@ -313,6 +324,56 @@ pub fn build_policy(cfg: &Config) -> (Vec<FilterSpec>, Vec<String>) {
         let mut conds = vec![Cond::Protocol(IPPROTO_ICMPV6)];
         conds.extend((133..=136).map(Cond::LocalPort));
         specs.push(FilterSpec::permit("Phoswire: IPv6 neighbour discovery", layer, W_ESSENTIAL, conds));
+    }
+
+    // Windows Update, BITS, account sign-in: services that take on the
+    // user's identity, which no rule for the service matches (see
+    // `Config::user_services_allowed`).
+    if cfg.user_services_allowed() {
+        match (svchost.clone(), win::signed_in_user_sd()) {
+            (Ok(app), Ok(sd)) => {
+                for layer in Layer::OUTBOUND {
+                    specs.push(FilterSpec::permit(
+                        "Phoswire: Windows services acting as a signed-in user",
+                        layer,
+                        W_USER_SERVICES,
+                        vec![
+                            Cond::App(app.clone()),
+                            Cond::UserSd(sd.clone()),
+                            Cond::Protocol(IPPROTO_TCP),
+                            Cond::RemotePort(80),
+                            Cond::RemotePort(443),
+                        ],
+                    ));
+                }
+            }
+            (Err(e), _) | (_, Err(e)) => warnings.push(format!(
+                "Windows services acting as a signed-in user are not allowed, so Windows Update may fail: {e}"
+            )),
+        }
+    }
+
+    // The requests they make as themselves; the permit above has the rest.
+    for service in UPDATE_SERVICES {
+        match (svchost.clone(), win::service_sd(service)) {
+            (Ok(app), Ok(sd)) => {
+                for layer in Layer::OUTBOUND {
+                    specs.push(FilterSpec::permit(
+                        format!("Phoswire: Windows Update ({service})"),
+                        layer,
+                        W_ESSENTIAL,
+                        vec![
+                            Cond::App(app.clone()),
+                            Cond::UserSd(sd.clone()),
+                            Cond::Protocol(IPPROTO_TCP),
+                            Cond::RemotePort(80),
+                            Cond::RemotePort(443),
+                        ],
+                    ));
+                }
+            }
+            (Err(e), _) | (_, Err(e)) => warnings.push(format!("Windows Update rule for {service} skipped: {e}")),
+        }
     }
 
     // Name resolution, scoped to the DNS Client service only.
@@ -473,6 +534,9 @@ pub struct NetEvent {
     pub loopback: bool,
     /// NT device path of the executable, when WFP knows it.
     pub app: Option<String>,
+    /// The connection was made with the identity of a person's account
+    /// rather than a service's.
+    pub as_user: bool,
     pub protocol: u8,
     pub v6: bool,
     pub local_port: u16,
@@ -517,6 +581,8 @@ unsafe extern "system" fn on_net_event(context: *mut core::ffi::c_void, event: *
         layer_id,
         loopback,
         app,
+        as_user: has(FWPM_NET_EVENT_FLAG_USER_ID_SET)
+            && win::sid_to_string(h.userId.cast()).is_some_and(|s| win::is_user_sid(&s)),
         protocol: if has(FWPM_NET_EVENT_FLAG_IP_PROTOCOL_SET) { h.ipProtocol } else { 0 },
         v6,
         local_port: if has(FWPM_NET_EVENT_FLAG_LOCAL_PORT_SET) { h.localPort } else { 0 },
@@ -1261,6 +1327,51 @@ mod tests {
             assert!(specs.iter().all(|s| !(s.layer == layer && s.permit && s.conds.is_empty())));
             // The block must be the lowest-weight filter in its layer.
             assert!(specs.iter().filter(|s| s.layer == layer && s.permit).all(|s| s.weight > blocks[0].weight));
+        }
+    }
+
+    #[test]
+    fn services_acting_as_a_user_get_web_access_unless_paranoid() {
+        let permits = |mode, paranoid| {
+            let (specs, warnings) = build_policy(&Config { mode, paranoid, ..Config::default() });
+            assert!(warnings.is_empty(), "{warnings:?}");
+            specs.into_iter().filter(|s| s.weight == W_USER_SERVICES).collect::<Vec<_>>()
+        };
+        let on = permits(Mode::Normal, false);
+        assert_eq!(on.iter().map(|s| s.layer).collect::<Vec<_>>(), Layer::OUTBOUND);
+        let want = [
+            Cond::App(app_id(&svchost()).unwrap()),
+            Cond::UserSd(win::signed_in_user_sd().unwrap()),
+            Cond::Protocol(IPPROTO_TCP),
+            Cond::RemotePort(80),
+            Cond::RemotePort(443),
+        ];
+        assert!(on.iter().all(|s| s.permit && s.conds == want));
+        assert!(permits(Mode::Normal, true).is_empty(), "paranoid mode leaves it out");
+        assert!(permits(Mode::Disabled, false).is_empty());
+    }
+
+    #[test]
+    fn update_services_are_allowed_without_any_rule() {
+        for (mode, paranoid) in [(Mode::Normal, false), (Mode::Normal, true), (Mode::Learning, false)] {
+            let (specs, warnings) = build_policy(&Config { mode, paranoid, ..Config::default() });
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let updates: Vec<_> = specs.iter().filter(|s| s.name.starts_with("Phoswire: Windows Update")).collect();
+            assert_eq!(updates.len(), 6);
+            for service in ["wuauserv", "UsoSvc", "DoSvc"] {
+                let want = [
+                    Cond::App(app_id(&svchost()).unwrap()),
+                    Cond::UserSd(win::service_sd(service).unwrap()),
+                    Cond::Protocol(IPPROTO_TCP),
+                    Cond::RemotePort(80),
+                    Cond::RemotePort(443),
+                ];
+                let layers: Vec<_> = updates.iter().filter(|s| s.permit && s.conds == want).map(|s| s.layer).collect();
+                assert_eq!(layers, Layer::OUTBOUND, "{service}");
+            }
+            // BITS works for any program, so it is never allowed by itself.
+            let bits = Cond::UserSd(win::service_sd("BITS").unwrap());
+            assert!(!specs.iter().any(|s| s.conds.contains(&bits)));
         }
     }
 

@@ -603,7 +603,7 @@ impl Core {
             Request::Blocked => {
                 let mut entries: Vec<Blocked> = self.blocked.values().cloned().collect();
                 entries.sort_by_key(|b| std::cmp::Reverse(b.last));
-                Ok(Reply::Blocked { entries })
+                Ok(Reply::Blocked { entries, user_services_held: self.cfg.user_services_held() })
             }
             Request::ClearBlocked => {
                 self.blocked.clear();
@@ -612,7 +612,11 @@ impl Core {
             // Normally answered by `answer` without the lock; kept for completeness.
             Request::Connections => {
                 let rules: Vec<_> = self.cfg.active_rules().cloned().collect();
-                Ok(Reply::Connections { mode: self.cfg.mode, paranoid: self.cfg.paranoid, apps: conns::collect(&rules) })
+                Ok(Reply::Connections {
+                    mode: self.cfg.mode,
+                    paranoid: self.cfg.paranoid,
+                    apps: conns::collect(&rules),
+                })
             }
             Request::BlocklistAdd { name, path: Some(path), url: None } => self.add_blocklist(name, path),
             Request::BlocklistAdd { path: Some(_), url: Some(_), .. } => Err("give a file or --url, not both".into()),
@@ -931,6 +935,13 @@ impl Core {
                 if on { "suspended (`phoswire allow <path>` keeps one)" } else { "back in force" },
                 affected.join("\n  ")
             ));
+        }
+        if on {
+            message.push_str(
+                "\nWarning: Windows services can no longer connect while acting as a signed-in user, so Windows \
+                 Update and Microsoft account sign-in may fail. To install updates, switch paranoid mode off for as \
+                 long as it takes.",
+            );
         }
         Ok(Reply::Done { message })
     }
@@ -1301,8 +1312,12 @@ impl Core {
     }
 
     fn record_block(&mut self, ev: &NetEvent, path: String, inbound: bool) {
-        let services = if win::is_svchost(&path) { self.services_for(ev) } else { Vec::new() };
-        let rules: Vec<&config::Rule> = match services.is_empty() {
+        let svchost = win::is_svchost(&path);
+        // Acting as a user hides the service from the filters, so a rule for
+        // the service is not one that should have let this through.
+        let as_user = svchost && ev.as_user;
+        let services = if svchost { self.services_for(ev) } else { Vec::new() };
+        let rules: Vec<&config::Rule> = match services.is_empty() || as_user {
             true => self.cfg.covering(&path, None).collect(),
             false => services.iter().flat_map(|s| self.cfg.covering(&path, Some(s.as_str()))).collect(),
         };
@@ -1331,13 +1346,10 @@ impl Core {
             Some(addr) => format!("{addr}:{}", ev.remote_port),
             None => "?".into(),
         };
-        let key = format!("{}|{inbound}", subject.to_ascii_lowercase());
+        let key = format!("{}|{inbound}|{as_user}", subject.to_ascii_lowercase());
         let now = config::now();
         if let Some(entry) = self.blocked.get_mut(&key) {
-            entry.count += 1;
-            entry.last = now;
-            entry.remote = remote;
-            entry.protocol = ev.protocol;
+            entry.seen(remote, ev.protocol, now);
             entry.local_only = local_only;
             return;
         }
@@ -1348,7 +1360,17 @@ impl Core {
         }
         self.blocked.insert(
             key,
-            Blocked { path: subject, inbound, protocol: ev.protocol, remote, count: 1, last: now, local_only },
+            Blocked {
+                path: subject,
+                inbound,
+                protocol: ev.protocol,
+                remotes: vec![remote.clone()],
+                remote,
+                count: 1,
+                last: now,
+                local_only,
+                as_user,
+            },
         );
     }
 }

@@ -203,6 +203,30 @@ pub struct Blocked {
     /// this address is outside it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_only: bool,
+    /// `svchost.exe` connecting as a signed-in user, which hides which
+    /// service it was. Whose account it was is left out on purpose: any
+    /// signed-in user can read this list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub as_user: bool,
+    /// Every address tried, the latest first, up to [`MAX_REMOTES`].
+    #[serde(default)]
+    pub remotes: Vec<String>,
+}
+
+/// Most addresses remembered per blocked program.
+pub const MAX_REMOTES: usize = 16;
+
+impl Blocked {
+    /// Records another attempt at `remote`.
+    pub fn seen(&mut self, remote: String, protocol: u8, now: u64) {
+        self.count += 1;
+        self.last = now;
+        self.protocol = protocol;
+        self.remotes.retain(|r| *r != remote);
+        self.remotes.insert(0, remote.clone());
+        self.remotes.truncate(MAX_REMOTES);
+        self.remote = remote;
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -217,7 +241,13 @@ pub enum Reply {
         #[serde(default)]
         paranoid: bool,
     },
-    Blocked { entries: Vec<Blocked> },
+    Blocked {
+        entries: Vec<Blocked>,
+        /// Paranoid mode is blocking services acting as a signed-in user
+        /// (see [`crate::config::Config::user_services_held`]).
+        #[serde(default)]
+        user_services_held: bool,
+    },
     Connections {
         mode: Mode,
         #[serde(default)]
@@ -506,6 +536,24 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_entries_remember_each_address_once_latest_first() {
+        // As an older service sends it.
+        let old = r#"{"path":"a.exe","inbound":false,"protocol":6,"remote":"1.1.1.1:443","count":1,"last":1}"#;
+        let mut b: Blocked = serde_json::from_str(old).unwrap();
+        assert!(!b.as_user && b.remotes.is_empty());
+        b.remotes = vec![b.remote.clone()];
+        b.seen("2.2.2.2:80".into(), 6, 2);
+        b.seen("1.1.1.1:443".into(), 6, 3);
+        assert_eq!((b.count, b.last, b.remote.as_str()), (3, 3, "1.1.1.1:443"));
+        assert_eq!(b.remotes, ["1.1.1.1:443", "2.2.2.2:80"]);
+        for i in 0..40 {
+            b.seen(format!("3.3.3.3:{i}"), 6, 4);
+        }
+        assert_eq!(b.remotes.len(), MAX_REMOTES);
+        assert_eq!(b.remotes[0], b.remote);
+    }
 
     /// The client-side impostor check must be able to read the owner of a
     /// pipe it opened at identification level. A pipe made by an ordinary

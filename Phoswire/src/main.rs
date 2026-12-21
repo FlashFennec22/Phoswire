@@ -90,6 +90,7 @@ enum Command {
     /// Paranoid mode, `on` or `off`: built-in tools attackers often use
     /// (PowerShell, rundll32, mshta, certutil, ...) connect only if allowed by
     /// hand, even while learning. Learned rules for them are suspended, not deleted.
+    /// Windows Update may fail while it is on.
     Paranoid {
         #[arg(value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
         on: bool,
@@ -260,6 +261,7 @@ fn print_reply(reply: Reply) -> Result<(), String> {
             }
             if s.paranoid {
                 println!("  paranoid: on; built-in tools attackers often use connect only if allowed by hand");
+                println!("  Windows Update and Microsoft account sign-in may fail while it is on.");
                 if s.suspended > 0 {
                     println!("  {} learned rule(s) for such tools suspended; `phoswire list` shows them", s.suspended);
                 }
@@ -347,7 +349,7 @@ fn print_reply(reply: Reply) -> Result<(), String> {
                 println!("update into a new folder. Only folders that just administrators can add to qualify.");
             }
         }
-        Reply::Blocked { entries } => {
+        Reply::Blocked { entries, user_services_held } => {
             if entries.is_empty() {
                 println!("Nothing has been blocked.");
             }
@@ -360,8 +362,24 @@ fn print_reply(reply: Reply) -> Result<(), String> {
                     b.remote,
                     b.count,
                     age(b.last),
-                    if b.local_only { "  (outside the local network)" } else { "" }
+                    match (b.local_only, b.as_user) {
+                        (true, _) => "  (outside the local network)",
+                        (_, true) => "  (acting as a signed-in user)",
+                        _ => "",
+                    }
                 );
+                if b.remotes.len() > 1 {
+                    println!("      also: {}", b.remotes[1..].join(", "));
+                }
+            }
+            if entries.iter().any(|b| b.as_user) {
+                println!();
+                println!("\"acting as a signed-in user\": a Windows service connecting on a user's behalf, as Windows");
+                println!("Update and account sign-in do. Rules for a service do not match these connections, so");
+                println!("learning cannot fix them. TCP ports 80 and 443 are open to them except in paranoid mode.");
+                if user_services_held {
+                    println!("Paranoid mode is on: switch it off while you install updates.");
+                }
             }
             if entries.iter().any(|b| b.local_only) {
                 println!();

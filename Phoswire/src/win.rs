@@ -515,6 +515,32 @@ pub fn service_sd(service: &str) -> Result<Vec<u8>, String> {
     sddl_to_sd(&format!("O:SYG:SYD:(A;;CCRC;;;{sid})"))
 }
 
+/// A security descriptor that the token of anyone signed in at the computer
+/// (or over Remote Desktop) passes, and the services' own accounts do not.
+pub fn signed_in_user_sd() -> Result<Vec<u8>, String> {
+    sddl_to_sd("O:SYG:SYD:(A;;CCRC;;;IU)")
+}
+
+/// True for the SID of a person's account: local or domain (`S-1-5-21-…`)
+/// or Microsoft Entra (`S-1-12-1-…`), as opposed to SYSTEM and the like.
+pub fn is_user_sid(sid: &str) -> bool {
+    sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-12-1-")
+}
+
+/// The text form of a SID, or `None` if it is not valid.
+///
+/// # Safety
+/// `sid` must be null or point to a SID.
+pub unsafe fn sid_to_string(sid: PSID) -> Option<String> {
+    let mut text = null_mut();
+    if sid.is_null() || ConvertSidToStringSidW(sid, &mut text) == 0 {
+        return None;
+    }
+    let s = from_wide_ptr(text);
+    LocalFree(text.cast());
+    Some(s)
+}
+
 /// Like [`service_sd`], for the account this process runs as: SYSTEM for
 /// the service, the administrator for `phoswire run`.
 pub fn own_user_sd() -> Result<Vec<u8>, String> {
@@ -837,6 +863,69 @@ pub fn resolve_path(path: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether this process's token gets the "match filter" right from `sd`,
+    /// which is how WFP decides an `ALE_USER_ID` condition.
+    fn passes(sd: &[u8]) -> bool {
+        use windows_sys::Win32::Security::{
+            AccessCheck, DuplicateToken, SecurityIdentification, GENERIC_MAPPING, PRIVILEGE_SET, TOKEN_DUPLICATE,
+            TOKEN_QUERY,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        unsafe {
+            let (mut token, mut copy): (HANDLE, HANDLE) = (null_mut(), null_mut());
+            assert_ne!(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut token), 0);
+            assert_ne!(DuplicateToken(token, SecurityIdentification, &mut copy), 0);
+            let mapping: GENERIC_MAPPING = std::mem::zeroed();
+            let mut privileges = [0u64; 32];
+            let mut len = size_of_val(&privileges) as u32;
+            let (mut granted, mut ok) = (0, 0);
+            let rc = AccessCheck(
+                sd.as_ptr() as _,
+                copy,
+                1,
+                &mapping,
+                privileges.as_mut_ptr() as *mut PRIVILEGE_SET,
+                &mut len,
+                &mut granted,
+                &mut ok,
+            );
+            let error = last_error();
+            CloseHandle(copy);
+            CloseHandle(token);
+            assert_ne!(rc, 0, "AccessCheck failed (error {error})");
+            ok != 0
+        }
+    }
+
+    #[test]
+    fn a_signed_in_user_passes_the_user_check_but_not_a_service_check() {
+        // A build server may run tests as a service, which is not signed in.
+        let signed_in = unsafe {
+            let mut sid = [0u64; 9];
+            let mut len = size_of_val(&sid) as u32;
+            use windows_sys::Win32::Security::{CheckTokenMembership, CreateWellKnownSid, WinInteractiveSid};
+            assert_ne!(CreateWellKnownSid(WinInteractiveSid, null_mut(), sid.as_mut_ptr().cast(), &mut len), 0);
+            let mut member = 0;
+            assert_ne!(CheckTokenMembership(null_mut(), sid.as_mut_ptr().cast(), &mut member), 0);
+            member != 0
+        };
+        assert_eq!(passes(&signed_in_user_sd().unwrap()), signed_in);
+        // Why a rule for the service does not match while it acts as a user.
+        assert!(!passes(&service_sd("wuauserv").unwrap()));
+        assert!(!passes(&service_sd("BITS").unwrap()));
+    }
+
+    #[test]
+    fn people_are_told_from_service_accounts() {
+        for sid in ["S-1-5-21-1-2-3-1000", "S-1-12-1-1-2-3-4"] {
+            assert!(is_user_sid(sid), "{sid}");
+        }
+        for sid in ["S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-80-1-2-3-4-5"] {
+            assert!(!is_user_sid(sid), "{sid}");
+        }
+        assert_eq!(unsafe { sid_to_string(null_mut()) }, None);
+    }
 
     #[test]
     fn resolved_paths_have_no_verbatim_prefix() {

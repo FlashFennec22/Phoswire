@@ -413,6 +413,8 @@ pub struct Config {
     /// stay off the network unless allowed by hand. Learning never
     /// whitelists them and blocks them while it runs, and the rules learning
     /// made for them before are suspended ([`suspended`]), not deleted.
+    /// It also blocks services acting as a signed-in user
+    /// ([`Config::user_services_allowed`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paranoid: bool,
 }
@@ -560,6 +562,28 @@ impl Config {
         })
     }
 
+    /// Whether `svchost.exe` may make web connections (TCP 80 and 443) while
+    /// acting as a signed-in user.
+    ///
+    /// Services such as Windows Update, BITS and Microsoft account sign-in
+    /// take on the user's identity for some of their requests. All Windows
+    /// then shows a filter is `svchost.exe` and the user, not the service,
+    /// so a rule for the service does not match and the request is blocked
+    /// however often the service is learned. The permit cannot be limited to
+    /// one service for the same reason: BITS makes downloads for any program
+    /// that asks, `bitsadmin` included, which is why paranoid mode leaves it
+    /// out.
+    pub fn user_services_allowed(&self) -> bool {
+        !self.paranoid
+    }
+
+    /// True while paranoid mode is blocking such connections, which is worth
+    /// pointing out because Windows Update fails without saying why.
+    /// Learning leaves outbound traffic open, so nothing is blocked then.
+    pub fn user_services_held(&self) -> bool {
+        self.mode == Mode::Normal && !self.user_services_allowed()
+    }
+
     /// True when paranoid mode holds `rule` out of force (see [`suspended`]).
     pub fn suspends(&self, rule: &Rule) -> bool {
         suspended(self.paranoid, rule)
@@ -662,6 +686,17 @@ pub fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_services_follow_paranoid_mode() {
+        // A test build saved a setting of its own; it no longer counts.
+        let mut cfg: Config = serde_json::from_str(r#"{"mode":"normal","rules":[],"user_services":false}"#).unwrap();
+        assert!(cfg.user_services_allowed() && !cfg.user_services_held());
+        cfg.paranoid = true;
+        assert!(!cfg.user_services_allowed() && cfg.user_services_held());
+        cfg.mode = Mode::Learning;
+        assert!(!cfg.user_services_held(), "nothing outbound is blocked while learning");
+    }
 
     #[test]
     fn rules_match_whatever_the_case_of_any_letter() {

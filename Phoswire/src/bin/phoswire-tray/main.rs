@@ -122,6 +122,9 @@ struct Shared {
     latest: Mutex<Option<Snapshot>>,
     /// The newest list of blocklist hits, until the window takes it.
     hits: Mutex<Option<Vec<BlocklistHit>>>,
+    /// Paranoid mode has blocked a Windows service acting as a
+    /// signed-in user, as Windows Update does.
+    user_services_blocked: AtomicBool,
     /// Look at the connections on the next wake-up, whenever the last look was.
     refresh: AtomicBool,
     worker: OnceLock<Thread>,
@@ -144,6 +147,16 @@ struct App {
     alerts: alerts::Tracker,
     /// The last list of blocklist hits, for the details box.
     hits: Vec<BlocklistHit>,
+    /// The user has been told that such services are blocked.
+    user_services_told: bool,
+    /// What the last notification was about, for when it is clicked.
+    notified: Notice,
+}
+
+#[derive(Clone, Copy)]
+enum Notice {
+    Hits,
+    UserServices,
 }
 
 thread_local! {
@@ -264,6 +277,7 @@ fn main() {
             visible: AtomicBool::new(!hidden),
             latest: Mutex::new(None),
             hits: Mutex::new(None),
+            user_services_blocked: AtomicBool::new(false),
             refresh: AtomicBool::new(false),
             worker: OnceLock::new(),
         });
@@ -283,6 +297,8 @@ fn main() {
             icon: small_icon,
             alerts: alerts::Tracker::default(),
             hits: Vec::new(),
+            user_services_told: false,
+            notified: Notice::Hits,
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
         with_app(|a| {
@@ -305,6 +321,7 @@ fn main() {
                 if s.refresh.swap(false, Ordering::Relaxed) || due {
                     let snapshot = fetch(preview);
                     *s.latest.lock().unwrap() = Some(snapshot);
+                    s.user_services_blocked.store(user_services_blocked(preview), Ordering::Relaxed);
                     PostMessageW(hwnd_value as HWND, WM_SNAPSHOT, 0, 0);
                     looked = Some(Instant::now());
                 }
@@ -356,6 +373,16 @@ fn fetch_hits(preview: bool) -> Option<Vec<BlocklistHit>> {
         Ok(Reply::BlocklistHits { hits }) => Some(hits),
         _ => None,
     }
+}
+
+/// Whether a Windows service acting as a signed-in user has been blocked
+/// by paranoid mode.
+fn user_services_blocked(preview: bool) -> bool {
+    !preview
+        && matches!(
+            ipc::view_request(&Request::Blocked),
+            Ok(Reply::Blocked { entries, user_services_held: true }) if entries.iter().any(|b| b.as_user && !b.inbound)
+        )
 }
 
 /// Treats every program that has a connection as if it were whitelisted.
@@ -488,6 +515,17 @@ impl App {
             self.snapshot = Some(s);
             self.render();
         }
+        // Said once, and again only if it was put right in between.
+        let blocked = self.shared.user_services_blocked.load(Ordering::Relaxed);
+        if blocked && !self.user_services_told {
+            self.notified = Notice::UserServices;
+            self.notify(
+                "Phoswire may be blocking Windows Update",
+                "A Windows service acting on your behalf was blocked by paranoid mode. Windows Update and Microsoft \
+                 account sign-in work this way. Click for details.",
+            );
+        }
+        self.user_services_told = blocked;
     }
 
     fn render(&mut self) {
@@ -565,6 +603,7 @@ impl App {
         let Some(hits) = self.shared.hits.lock().unwrap().take() else { return };
         if let Some(alert) = self.alerts.update(&hits) {
             let (title, body) = alerts::text(&alert);
+            self.notified = Notice::Hits;
             self.notify(&title, &body);
         }
         self.hits = hits;
@@ -579,6 +618,23 @@ impl App {
         copy_text(&mut data.szInfoTitle, title);
         copy_text(&mut data.szInfo, body);
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+    }
+
+    /// The notification was clicked: details of whatever it was about.
+    fn show_notified(&self) {
+        match self.notified {
+            Notice::Hits => self.show_hits(),
+            Notice::UserServices => {
+                let text = wide(
+                    "Some Windows services, such as Windows Update, BITS and Microsoft account sign-in, connect with \
+                     your identity instead of their own. Phoswire then cannot tell which service it is, and whitelisting \
+                     the service or using learning mode does not help.\n\n\
+                     Paranoid mode blocks these connections, because any program can use BITS to download files.\n\n\
+                     To install updates, untick \u{201c}Paranoid mode\u{201d} in the tray menu, and tick it again afterwards.",
+                );
+                unsafe { MessageBoxW(self.hwnd, text.as_ptr(), w!("Phoswire"), MB_OK | MB_ICONWARNING) };
+            }
+        }
     }
 
     /// The details box: which programs tried which listed addresses.
@@ -682,7 +738,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(hwnd),
                 NIN_BALLOONUSERCLICK => {
-                    with_app(|a| a.show_hits());
+                    with_app(|a| a.show_notified());
                 }
                 _ => {}
             }
