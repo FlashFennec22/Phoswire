@@ -824,6 +824,113 @@ pub fn onlink_prefixes() -> Vec<(IpAddr, u8)> {
     out
 }
 
+/// The DNS servers of every network adapter that is up.
+pub fn dns_servers() -> Vec<IpAddr> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST,
+        GAA_FLAG_SKIP_UNICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{SOCKADDR_IN, SOCKADDR_IN6};
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+    const FLAGS: u32 =
+        GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_FRIENDLY_NAME;
+    let mut out = Vec::new();
+    let mut size = 16 * 1024u32;
+    for _ in 0..4 {
+        // u64-backed so the structs are suitably aligned.
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        size = (buf.len() * 8) as u32;
+        let rc = unsafe { GetAdaptersAddresses(0, FLAGS, null(), buf.as_mut_ptr().cast(), &mut size) };
+        if rc == ERROR_BUFFER_OVERFLOW {
+            continue;
+        }
+        if rc != NO_ERROR {
+            return out;
+        }
+        unsafe {
+            let mut adapter = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+            while !adapter.is_null() {
+                let mut server = (*adapter).FirstDnsServerAddress;
+                while (*adapter).OperStatus == IfOperStatusUp && !server.is_null() {
+                    let sockaddr = (*server).Address.lpSockaddr;
+                    let addr = match u32::from((*sockaddr).sa_family) {
+                        AF_INET => {
+                            let a = &*(sockaddr as *const SOCKADDR_IN);
+                            Some(IpAddr::V4(Ipv4Addr::from(a.sin_addr.S_un.S_addr.to_ne_bytes())))
+                        }
+                        AF_INET6 => {
+                            let a = &*(sockaddr as *const SOCKADDR_IN6);
+                            Some(IpAddr::V6(Ipv6Addr::from(a.sin6_addr.u.Byte)))
+                        }
+                        _ => None,
+                    };
+                    out.extend(addr.filter(|a| !out.contains(a)));
+                    server = (*server).Next;
+                }
+                adapter = (*adapter).Next;
+            }
+        }
+        return out;
+    }
+    out
+}
+
+/// Every UDP socket on `port`, as `(local address, process)`.
+fn udp_owners(port: u16) -> Vec<(IpAddr, u32)> {
+    let mut out = Vec::new();
+    unsafe {
+        if let Some(buf) = fetch_table(|p, s| GetExtendedUdpTable(p, s, 0, AF_INET, UDP_TABLE_OWNER_PID, 0)) {
+            let t = buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID;
+            let rows: &[MIB_UDPROW_OWNER_PID] =
+                std::slice::from_raw_parts((*t).table.as_ptr(), (*t).dwNumEntries as usize);
+            out.extend(
+                rows.iter()
+                    .filter(|r| net_port(r.dwLocalPort) == port)
+                    .map(|r| (IpAddr::V4(Ipv4Addr::from(r.dwLocalAddr.to_ne_bytes())), r.dwOwningPid)),
+            );
+        }
+        if let Some(buf) = fetch_table(|p, s| GetExtendedUdpTable(p, s, 0, AF_INET6, UDP_TABLE_OWNER_PID, 0)) {
+            let t = buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID;
+            let rows: &[MIB_UDP6ROW_OWNER_PID] =
+                std::slice::from_raw_parts((*t).table.as_ptr(), (*t).dwNumEntries as usize);
+            out.extend(
+                rows.iter()
+                    .filter(|r| net_port(r.dwLocalPort) == port)
+                    .map(|r| (IpAddr::V6(Ipv6Addr::from(r.ucLocalAddr)), r.dwOwningPid)),
+            );
+        }
+    }
+    out
+}
+
+/// The socket that answers for `addr`: one bound to it, or else one bound
+/// to every address (an IPv6 one may take IPv4 too).
+fn owner_of(owners: &[(IpAddr, u32)], addr: IpAddr) -> Option<u32> {
+    let bound = |want: IpAddr| owners.iter().find(|(a, _)| *a == want).map(|&(_, pid)| pid);
+    bound(addr)
+        .or_else(|| addr.is_ipv4().then(|| bound(Ipv4Addr::UNSPECIFIED.into())).flatten())
+        .or_else(|| bound(Ipv6Addr::UNSPECIFIED.into()))
+}
+
+/// The processes on this machine that Windows sends its name lookups to: ad
+/// blockers, encrypted-DNS proxies and some VPNs work this way.
+pub fn local_dns_pids() -> Vec<u32> {
+    let mut servers = dns_servers();
+    if servers.iter().any(|a| !a.is_loopback()) {
+        let own = onlink_prefixes();
+        servers.retain(|a| a.is_loopback() || own.iter().any(|(o, _)| o == a));
+    }
+    if servers.is_empty() {
+        return Vec::new();
+    }
+    let owners = udp_owners(53);
+    let mut pids: Vec<u32> = servers.into_iter().filter_map(|a| owner_of(&owners, a)).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
 /// True when this process runs with administrator rights: elevated through
 /// UAC, or as an administrator with UAC switched off. Only such a process can
 /// open the control pipe.
@@ -914,6 +1021,26 @@ mod tests {
         // Why a rule for the service does not match while it acts as a user.
         assert!(!passes(&service_sd("wuauserv").unwrap()));
         assert!(!passes(&service_sd("BITS").unwrap()));
+    }
+
+    #[test]
+    fn the_socket_bound_to_the_address_answers_before_a_general_one() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let owners = [(ip("0.0.0.0"), 1), (ip("127.0.0.1"), 2), (ip("::"), 3)];
+        assert_eq!(owner_of(&owners, ip("127.0.0.1")), Some(2));
+        assert_eq!(owner_of(&owners, ip("127.0.0.53")), Some(1));
+        assert_eq!(owner_of(&owners, ip("::1")), Some(3));
+        assert_eq!(owner_of(&owners[2..], ip("127.0.0.1")), Some(3), "a dual-stack socket");
+        assert_eq!(owner_of(&owners[..2], ip("::1")), None);
+    }
+
+    /// Shows what this machine has; there is nothing to compare it with.
+    #[test]
+    fn dns_servers_can_be_read() {
+        eprintln!("DNS servers: {:?}", dns_servers());
+        for pid in local_dns_pids() {
+            eprintln!("answered on this machine by {pid}: {:?}", process_path(pid));
+        }
     }
 
     #[test]

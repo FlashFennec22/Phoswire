@@ -46,6 +46,12 @@ Blocklists still apply to these connections.
 
 `phoswire blocked` marks connections of this kind `acting as a signed-in user`.
 
+## Why did everything stop working after I installed it?
+
+If you run a DNS ad blocker, an encrypted-DNS program or certain VPNs, Windows sends its name lookups to that program instead of to your router. Until the program is whitelisted it cannot look anything up, so almost every connection fails, even for whitelisted programs. Learning mode normally whitelists it for you.
+
+Phoswire notices this in normal mode: `phoswire status`, `phoswire blocked` and a tray notification name the program and say how to allow it. It is never allowed automatically, because malware can redirect name lookups to itself in the same way. **If you do not recognise the program, do not allow it.**
+
 ## Is it very heavy on system resources?
 
 Phoswire barely exists from a system resources perspective, taking up just over 2 MB of RAM on a typical system.

@@ -349,7 +349,7 @@ fn print_reply(reply: Reply) -> Result<(), String> {
                 println!("update into a new folder. Only folders that just administrators can add to qualify.");
             }
         }
-        Reply::Blocked { entries, user_services_held } => {
+        Reply::Blocked { entries, user_services_held, dns_blocked } => {
             if entries.is_empty() {
                 println!("Nothing has been blocked.");
             }
@@ -380,6 +380,12 @@ fn print_reply(reply: Reply) -> Result<(), String> {
                 if user_services_held {
                     println!("Paranoid mode is on: switch it off while you install updates.");
                 }
+            }
+            if let Some(dns) = dns_blocked {
+                println!();
+                println!("Windows sends its name lookups to {}, which is not", dns.path);
+                println!("whitelisted, so most connections will probably fail. If you installed it, allow it:");
+                println!("  {}", dns.allow_command());
             }
             if entries.iter().any(|b| b.local_only) {
                 println!();

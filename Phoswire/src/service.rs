@@ -21,7 +21,7 @@ use windows_service::{define_windows_service, service_dispatcher};
 use crate::blocklist::{self, Net};
 use crate::config::{self, BlocklistInfo, Config, Mode, Source};
 use crate::conns;
-use crate::ipc::{self, Blocked, BlocklistHit, Counters, Reply, Request, Status};
+use crate::ipc::{self, Blocked, BlocklistHit, Counters, LocalDns, Reply, Request, Status};
 use crate::wfp::{self, Engine, NetEvent};
 use crate::win;
 
@@ -53,6 +53,34 @@ const FETCH_START_DELAY: Duration = Duration::from_secs(120);
 const FETCH_POLL: Duration = Duration::from_secs(60);
 /// A downloaded list this old earns a warning in `status`.
 const STALE_SECS: u64 = 3 * 86_400;
+
+/// How long the answer to who does this machine's name lookups is reused.
+const LOCAL_DNS_TTL: Duration = Duration::from_secs(5);
+
+/// The programs on this machine that Windows sends its name lookups to.
+fn local_dns() -> Vec<LocalDns> {
+    let mut services = None;
+    let mut found = Vec::new();
+    for pid in win::local_dns_pids() {
+        let Some(path) = win::process_path(pid) else { continue };
+        let mut service = None;
+        if win::is_svchost(&path) {
+            let hosted = services.get_or_insert_with(win::services_by_pid).get(&pid);
+            // Without the service there is no rule to suggest: allowing all
+            // of svchost.exe is not one.
+            let Some(name) = hosted.and_then(|s| s.first()) else { continue };
+            service = Some(name.clone());
+        }
+        found.push(LocalDns { path, service });
+    }
+    found
+}
+
+/// The first of `programs` that has no rule in force. Only in normal mode:
+/// otherwise nothing outbound is blocked by default.
+fn blocked_dns<'a>(cfg: &Config, programs: &'a [LocalDns]) -> Option<&'a LocalDns> {
+    programs.iter().find(|p| cfg.mode == Mode::Normal && !cfg.covers(&p.path, p.service.as_deref()))
+}
 
 /// The version pattern to trust in place of `path`, if `path` is in a
 /// versioned folder and only administrators can add versions next to it.
@@ -124,6 +152,8 @@ pub struct Core {
     polled: HashSet<u32>,
     polled_reset: Instant,
     counters: Counters,
+    /// The last look at who does this machine's name lookups.
+    local_dns: Option<(Instant, Vec<LocalDns>)>,
     /// Why the data directory cannot be trusted. While set, nothing is read
     /// from or written to it and the configuration lives in memory only.
     storage_problem: Option<String>,
@@ -254,6 +284,7 @@ impl Core {
             polled: HashSet::new(),
             polled_reset: Instant::now(),
             counters: Counters::default(),
+            local_dns: None,
             storage_problem,
             unsaved: false,
             expire_error: None,
@@ -415,6 +446,17 @@ impl Core {
         }
     }
 
+    /// The program that does this machine's name lookups, if it is blocked.
+    /// It is only ever pointed out, never allowed automatically: malware
+    /// could take its place.
+    fn dns_blocked(&mut self) -> Option<LocalDns> {
+        if self.local_dns.as_ref().is_none_or(|(at, _)| at.elapsed() >= LOCAL_DNS_TTL) {
+            self.local_dns = Some((Instant::now(), local_dns()));
+        }
+        let (_, programs) = self.local_dns.as_ref()?;
+        blocked_dns(&self.cfg, programs).cloned()
+    }
+
     /// True once a timed learning period has run out but the mode has not
     /// (yet) been switched back.
     fn learning_overdue(&self) -> bool {
@@ -429,6 +471,14 @@ impl Core {
                 if let Some(why) = &self.storage_problem {
                     warnings.push(format!(
                         "changes are not saved and will be lost when the service stops: {why}"
+                    ));
+                }
+                if let Some(dns) = self.dns_blocked() {
+                    warnings.push(format!(
+                        "Windows sends its name lookups to {}, which is not whitelisted, so most connections, Windows \
+                         Update included, will probably fail. If you installed it, allow it: {}",
+                        dns.path,
+                        dns.allow_command()
                     ));
                 }
                 // Ask the engine rather than trusting our own bookkeeping:
@@ -603,7 +653,11 @@ impl Core {
             Request::Blocked => {
                 let mut entries: Vec<Blocked> = self.blocked.values().cloned().collect();
                 entries.sort_by_key(|b| std::cmp::Reverse(b.last));
-                Ok(Reply::Blocked { entries, user_services_held: self.cfg.user_services_held() })
+                Ok(Reply::Blocked {
+                    entries,
+                    user_services_held: self.cfg.user_services_held(),
+                    dns_blocked: self.dns_blocked(),
+                })
             }
             Request::ClearBlocked => {
                 self.blocked.clear();
@@ -1812,4 +1866,38 @@ pub fn stop() -> Result<String, String> {
     service.stop().map_err(|e| describe(&e))?;
     wait_stopped(&service)?;
     Ok("stopped; Phoswire filters are removed and only Windows Firewall applies".into())
+}
+
+#[cfg(test)]
+mod dns_tests {
+    use super::*;
+
+    #[test]
+    fn a_name_lookup_program_without_a_rule_is_pointed_out() {
+        let blocker = LocalDns { path: r"C:\Program Files\Blocker\blocker.exe".into(), service: None };
+        let shared = LocalDns { path: win::system_svchost(), service: Some("SharedAccess".into()) };
+        let programs = [blocker.clone(), shared.clone()];
+        let mut cfg = Config::default();
+        assert_eq!(blocked_dns(&cfg, &[]), None);
+        assert_eq!(blocked_dns(&cfg, &programs), Some(&blocker));
+        for mode in [Mode::Learning, Mode::Disabled] {
+            assert_eq!(blocked_dns(&Config { mode, ..cfg.clone() }, &programs), None);
+        }
+        // As WFP and the learner write it, whatever the case.
+        cfg.add(blocker.path.to_lowercase(), None, false, Source::Learned);
+        assert_eq!(blocked_dns(&cfg, &programs), Some(&shared));
+        // A rule for another service of the shared host does not count.
+        cfg.add(shared.path.clone(), Some("BITS".into()), false, Source::Learned);
+        assert_eq!(blocked_dns(&cfg, &programs), Some(&shared));
+        cfg.add(shared.path.clone(), shared.service.clone(), false, Source::Manual);
+        assert_eq!(blocked_dns(&cfg, &programs), None);
+    }
+
+    #[test]
+    fn the_command_to_allow_it_can_be_pasted() {
+        let mut dns = LocalDns { path: r"C:\Program Files\Blocker\blocker.exe".into(), service: None };
+        assert_eq!(dns.allow_command(), r#"phoswire allow "C:\Program Files\Blocker\blocker.exe""#);
+        dns.service = Some("SharedAccess".into());
+        assert!(dns.allow_command().ends_with(r#"blocker.exe" --service SharedAccess"#));
+    }
 }

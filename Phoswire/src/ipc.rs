@@ -213,6 +213,27 @@ pub struct Blocked {
     pub remotes: Vec<String>,
 }
 
+/// A program on this machine that Windows sends its name lookups to. While
+/// it is not whitelisted it cannot look anything up, so no program can reach
+/// anything by name, and nothing points to the cause.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalDns {
+    pub path: String,
+    /// The service, when `path` is the shared service host.
+    #[serde(default)]
+    pub service: Option<String>,
+}
+
+impl LocalDns {
+    /// The command that allows it.
+    pub fn allow_command(&self) -> String {
+        match &self.service {
+            Some(s) => format!("phoswire allow \"{}\" --service {s}", self.path),
+            None => format!("phoswire allow \"{}\"", self.path),
+        }
+    }
+}
+
 /// Most addresses remembered per blocked program.
 pub const MAX_REMOTES: usize = 16;
 
@@ -247,6 +268,9 @@ pub enum Reply {
         /// (see [`crate::config::Config::user_services_held`]).
         #[serde(default)]
         user_services_held: bool,
+        /// See [`LocalDns`].
+        #[serde(default)]
+        dns_blocked: Option<LocalDns>,
     },
     Connections {
         mode: Mode,
